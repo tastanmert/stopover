@@ -1,7 +1,7 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import type { Timer } from 'claude-code'
 import type { Language } from './i18n'
-import type { EngineLimits, Settings } from './logic'
+import type { CardWindow, EngineLimits, Settings } from './logic'
 
 export type Job = {
   id: string
@@ -21,6 +21,7 @@ export type Card = Job & {
   requestedAt: number
   path: string
   before: string
+  windows: CardWindow[] | undefined // An unreadable window forces a full-turn comparison.
   text: string
   instruction: string
   relay: boolean

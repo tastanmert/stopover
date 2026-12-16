@@ -186,22 +186,23 @@ function preserved(previous: ReturnType<typeof section>, current: ReturnType<typ
   return normalizeRest(current.rest) === normalizeRest(previous.rest)
 }
 
-export function verifyCard(before: string, after: string, heading: string, knownKey?: string) {
+export type CardWindow = { pre: string; post: string }
+
+export function verifyCard(before: string, after: string, heading: string, knownKey?: string, windows?: CardWindow[]) {
   const current = section(after, heading)
   if (!current.card?.body) return { error: 'failed:card' }
   const previous = section(before, heading, knownKey)
-  if (!preserved(previous, current)) return { error: 'failed:card-others-changed' }
+  const intact = windows === undefined ? preserved(previous, current) :
+    windows.every(({ pre, post }) => preserved(section(pre, heading, knownKey), section(post, heading)))
+  if (!intact) return { error: 'failed:card-others-changed' }
   if (previous.card && sameNote(current.card.body, previous.card.body)) return { error: 'failed:card' }
   return { block: current.card.block }
 }
 
-export function recheckCard(before: string, after: string, block: string) {
-  if (before === after) return
+export function recheckCard(after: string, block: string) {
   const heading = block.split(/\r?\n/, 1)[0]!.trimEnd()
   const current = section(cleanLines(after), heading)
-  if (!current.card) return 'failed:card'
-  if (!preserved(section(cleanLines(before), heading), current)) return 'failed:card-others-changed'
-  if (!sameNote(current.card.block, block)) return 'failed:card'
+  if (!current.card || !sameNote(current.card.block, block)) return 'failed:card'
 }
 
 export function mismatch(card: string, measured?: number) {

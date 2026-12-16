@@ -10,7 +10,7 @@ test('version matches across README, manifests and marketplace', () => {
   const relay = JSON.parse(read('relay/.claude-plugin/plugin.json'))
   const readme = read('README.md')
   assert.equal(name, 'stopover')
-  assert.equal(version, '0.2.0')
+  assert.equal(version, '1.0.0')
   assert.equal(relay.name, 'stopover-relay')
   assert.equal(relay.version, version)
   assert.equal(relay.types, './types/index.d.ts')
@@ -35,7 +35,7 @@ test('design doc uses the generic note path and the repo has no personal leftove
   const root = new URL('..', import.meta.url).pathname
   const files = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean)
   for (const file of files) {
-    if (file === 'tests/release.test.mjs') continue
+    if (file === 'tests/release.test.mjs' || /\.(png|gif)$/.test(file)) continue
     const text = read(file)
     assert.ok(!/\bember\b/i.test(text), file + ' mentions ember')
     assert.ok(!/\/Users\/(?!a\/)/.test(text), file + ' has a personal home path')

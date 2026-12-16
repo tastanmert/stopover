@@ -274,12 +274,16 @@ test('2 MiB notta kart doğrulanır ve son bölüm korunur', () => {
   expect(verifyCard(before, before.replace('eski', 'yeni'), '## A').block).toBe('## A\nyeni')
 })
 
-test('Başka bölümün metni, varlığı ve sırası korunur', () => {
+function verifyEdit(pre: string, post: string, heading: string, knownKey?: string) {
+  return verifyCard(pre, post, heading, knownKey, [{ pre, post }])
+}
+
+test('Araç çağrısı başka bölümün metnini, varlığını ve sırasını korumalı', () => {
   const before = '## B\nbir\n\n## C\niki'
   const after = '## A\r\nyeni\r\n' + before
   expect(verifyCard(before, after, '## A').block).toBe('## A\r\nyeni')
   for (const changed of [after.replace('bir', 'bir!'), after.split('## C')[0]!, '## A\nyeni\n## C\niki\n\n## B\nbir']) {
-    expect(verifyCard(before, changed, '## A').error).toBe('failed:card-others-changed')
+    expect(verifyEdit(before, changed, '## A').error).toBe('failed:card-others-changed')
   }
 })
 
@@ -298,16 +302,18 @@ test('Diğer oturum aynı anahtarla başlığını ve içeriğini güncelleyebil
 test('Başka oturumun kartı silinemez veya farklı anahtarla değiştirilemez', () => {
   const before = intro + peerCard + history
   for (const replacement of ['', peerCard.replace('44f2bcda', 'cafe1234')]) {
-    expect(verifyCard(before, intro + ownCard + replacement + history, ownHeading).error).toBe('failed:card-others-changed')
+    const after = intro + ownCard + replacement + history
+    expect(verifyEdit(before, after, ownHeading).error).toBe('failed:card-others-changed')
+    expect(verifyCard(before, after, ownHeading, undefined, []).block).toBe(ownCard.trimEnd())
   }
 })
 
 test('Eşzamanlı kart eklenirken giriş ve anahtarsız bölümler korunur', () => {
   for (const part of [history, '# Ek · 44f2bcda\nKoru', '## Arşiv · abcdefgh\nKoru', '## Eski · abcd1234\nKoru']) {
     const after = intro + ownCard + peerCard + part.replace('Koru', 'Değişti')
-    expect(verifyCard(intro + part, after, ownHeading).error).toBe('failed:card-others-changed')
+    expect(verifyEdit(intro + part, after, ownHeading).error).toBe('failed:card-others-changed')
   }
-  expect(verifyCard(intro, intro.replace('Giriş', '') + ownCard + peerCard, ownHeading).error).toBe('failed:card-others-changed')
+  expect(verifyEdit(intro, intro.replace('Giriş', '') + ownCard + peerCard, ownHeading).error).toBe('failed:card-others-changed')
 })
 
 test('Yeni kart en üste eklenirken diğer oturumların sırası değişebilir', () => {
@@ -317,19 +323,20 @@ test('Yeni kart en üste eklenirken diğer oturumların sırası değişebilir',
   expect(verifyCard(before, after, ownHeading).block).toBe(ownCard.trimEnd())
 })
 
-test('Son okumada diğer kart güncellenirken doğrulanan kart ve giriş korunur', () => {
+test('Son okumada yalnız doğrulanan kart korunmalı', () => {
   const before = intro + ownCard + peerCard
   const after = before.replace('B1', 'B2').replace(ownHeading, ownHeading + '  \r')
   const block = ownCard.trimEnd()
-  expect(recheckCard(before, after, block)).toBeUndefined()
-  expect(recheckCard(before, after.replace('A2', 'A3'), block)).toBe('failed:card')
-  expect(recheckCard(before, after.replace('Giriş', 'Yeni'), block)).toBe('failed:card-others-changed')
+  expect(recheckCard(after, block)).toBeUndefined()
+  expect(recheckCard(after.replace('A2', 'A3'), block)).toBe('failed:card')
+  expect(recheckCard(after.replace('Giriş', 'Yeni'), block)).toBeUndefined()
+  expect(recheckCard(intro + peerCard, block)).toBe('failed:card')
 })
 
 test('Karttan sonraki # Ek silinemez', () => {
   const before = '## A\neski\n# Ek\nkoru'
   const updated = '## A\nyeni\n### Ayrıntı\nbilgi'
-  expect(verifyCard(before, updated, '## A').error).toBe('failed:card-others-changed')
+  expect(verifyEdit(before, updated, '## A').error).toBe('failed:card-others-changed')
   expect(verifyCard(before, updated + '\n# Ek\nkoru', '## A').block).toBe(updated)
 })
 
@@ -406,6 +413,6 @@ test('Kayıtlı anahtar saati değişen başlığı tanır, yalnız başlığı 
   const heading = '## 12:20 · demo'
   const after = before.replace('12:10', '12:20')
   expect(verifyCard(before, after, heading, 'demo').error).toBe('failed:card')
-  expect(verifyCard(before, after.replace('eski', 'yeni'), heading, 'demo').block).toBe(heading + '\nyeni')
-  expect(verifyCard(before, after.replace('eski', 'yeni'), heading).error).toBe('failed:card-others-changed')
+  expect(verifyEdit(before, after.replace('eski', 'yeni'), heading, 'demo').block).toBe(heading + '\nyeni')
+  expect(verifyEdit(before, after.replace('eski', 'yeni'), heading).error).toBe('failed:card-others-changed')
 })

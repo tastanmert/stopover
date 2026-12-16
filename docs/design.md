@@ -1,4 +1,4 @@
-# Stopover 0.2.0 design
+# Stopover 1.0.0 design
 
 Stopover aims to manage long Claude Code sessions without disrupting the user, following the official guidance to run `/compact` while the cache is warm and save a note and run `/clear` when the work is done. The interface uses the user's language (`tr` or `en`).
 
@@ -83,7 +83,11 @@ The instructions are generic and contain no project-specific names.
 
 The heading in the reply must appear exactly once in the file, and the section content must have changed. If Stopover has a stored `cardKey`, the key at the end of the heading must match it. On the first save, Stopover accepts the first eight characters of the session ID. If the project uses a different key, the heading must be absent from the previous version of the file.
 
-A `## ` section belongs to another session if its heading ends with a ` · ` separator followed by a `[a-f0-9-]{8}` key different from the current session's key. Other sessions can add cards, update their existing cards, or reorder them. For each key seen in the previous read, at least the same number of cards must remain. The text left after removing the cards must stay intact, including YAML front matter and the introduction. If a card disappears or the remaining text changes, Stopover logs `failed:card-others-changed`, shows a one-line notice, and stops the operation. Stopover repeats this check just before compaction, in the desktop queue, and on every `/clear` attempt. At each of those points, the current session's card must also match the verified version.
+During the card turn, Stopover reads the note before and after each tool call in the current session. It checks each pair of reads that differs. Other sessions can rewrite or archive their cards between calls. If any read fails, Stopover compares the note from the start of the turn with the final version.
+
+A `## ` section belongs to another session if its heading ends with a ` · ` separator followed by a `[a-f0-9-]{8}` key different from the current session's key. For each comparison, the number of cards for each other session's key must stay the same or increase. Text outside the cards, including YAML front matter and the introduction, must stay intact. If either check fails, Stopover logs `failed:card-others-changed` and stops with a one-line notice.
+
+Once Stopover verifies the card, it checks only that the current session's section still matches the verified version. This check runs just before compaction, when the desktop queue runs the command, and on each `/clear` attempt.
 
 Stopover recognizes a UTF-8 BOM before the first heading. It ignores differences between CRLF and LF, trailing whitespace on lines, and blank lines at the end of the file when checking for content changes. Those differences alone do not count as a card update. If token counts matching `\d+(\.\d+)?\s?[KkMm]` in the card differ from the measured count by more than 25%, the card remains valid and Stopover logs `card:numbers-mismatch`.
 

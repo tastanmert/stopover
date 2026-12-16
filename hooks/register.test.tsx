@@ -149,6 +149,18 @@ function bash(on: On) {
   on('tool.call', { tool: 'Bash' }, () => ({ result: { stdout: '', stderr: '', interrupted: false } }))
 }
 
+function noteEditor(on: On, $: Engine, d: ReturnType<typeof engine>) {
+  let calls = 0
+  on('tool.call', { tool: 'Edit' }, (_, e) => {
+    const originalFile = d.file!
+    d.file = originalFile.replace(e.old_string, e.new_string)
+    return { result: { filePath: e.file_path, originalFile, oldString: e.old_string, newString: e.new_string,
+      structuredPatch: [], userModified: false, replaceAll: false } }
+  })
+  return (old_string: string, new_string: string) =>
+    $.tool.call({ tool: 'Edit', file_path: note, old_string, new_string, tool_use_id: 'edit-' + ++calls })
+}
+
 async function completeCard($: Engine, d: ReturnType<typeof engine>, line = 'Changed') {
   await d.clock.settle()
   await $.turn.start({ text: d.prompts.at(-1)!, turnId: 't1' })
@@ -937,15 +949,16 @@ test('Kapı sonrası iş soğuk önbellekle başlamaz', auto, async ($, on) => {
 })
 
 for (const kind of ['compact', 'handoff']) {
-  test('Başka bölüm değişince tek satır uyarı verilir / ' + kind, async ($, on) => {
+  test('Edit başka bölümü değiştirince tek satır uyarı verilir / ' + kind, async ($, on) => {
     const d = engine(on, $)
+    const edit = noteEditor(on, $, d)
     d.measure(270000)
     d.file = heading + '\nOld\n## Other\nKeep'
     await start($)
     await command($, 'stopover-' + kind)
     await d.clock.settle()
     await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
-    d.file = heading + '\nNew\n## Other\nChanged'
+    await edit('Old\n## Other\nKeep', 'New\n## Other\nChanged')
     await finish($, kind === 'compact' ? verified() : handedOff)
     await d.clock.settle()
     expect(d.records()[0].result).toBe('failed:card-others-changed')
@@ -1114,9 +1127,11 @@ test('Varsayılan not yolu güvenli ve çalışma dizinine özgüdür', async ($
   expect(/^root-[0-9a-f]{8}$/.test(await path('/'))).toBe(true)
 })
 
-for (const removed of [false, true]) {
-  test('Masaüstü kuyruğunda diğer oturumun kartı ' + (removed ? 'silinirse özet durur' : 'eklenirse özet sürer'), async ($, on) => {
+for (const change of ['diğer kart silindi', 'diğer kart eklendi', 'başka bölüm değişti', 'kendi kartı silindi']) {
+  test('Masaüstü kuyruğunda / ' + change, async ($, on) => {
     const d = engine(on, $)
+    d.measure(270000)
+    d.file = '## Other\nKeep\n' + heading
     let mark = ''
     on('command.run', { command: 'compact' }, (_, e) => {
       mark = e.args
@@ -1126,35 +1141,19 @@ for (const removed of [false, true]) {
     await start($)
     await command($, 'stopover-compact')
     await d.clock.settle()
-    if (removed) d.file = peer + heading
+    if (change === 'diğer kart silindi') d.file = peer + d.file
     await completeCard($, d)
-    d.file = removed ? d.file!.replace(peer, '') : peer + d.file
+    if (change === 'diğer kart silindi') d.file = d.file.replace(peer, '')
+    if (change === 'diğer kart eklendi') d.file = peer + d.file
+    if (change === 'başka bölüm değişti') d.file = d.file.replace('Keep', 'Changed')
+    const missing = change === 'kendi kartı silindi'
+    if (missing) d.file = '## Other\nKeep\n'
     const result = await $.session.compact({ trigger: 'manual', messages, instructions: mark })
-    expect(result.skip === undefined).toBe(!removed)
-    expect(d.records()[0].result).toBe(removed ? 'failed:card-others-changed' : 'compacted:summarizer')
-    expect(d.compacts).toHaveLength(removed ? 0 : 1)
+    expect(result.skip !== undefined).toBe(missing)
+    expect(d.records()[0].result).toBe(missing ? 'skipped:command' : 'compacted:summarizer')
+    expect(d.compacts).toHaveLength(missing ? 0 : 1)
   })
 }
-
-test('Masaüstü kuyruğunda başka bölüm değişirse özet durur', async ($, on) => {
-  const d = engine(on, $)
-  d.measure(270000)
-  d.file = '## Other\nKeep\n' + heading
-  let mark = ''
-  on('command.run', { command: 'compact' }, (_, e) => {
-    mark = e.args
-    return {}
-  })
-  d.onCompact = async () => { throw Error('Desktop compaction unavailable') }
-  await start($)
-  await command($, 'stopover-compact')
-  await completeCard($, d)
-  d.file = d.file!.replace('Keep', 'Changed')
-  const result = await $.session.compact({ trigger: 'manual', messages, instructions: mark })
-  expect(result.skip).toBeDefined()
-  expect(d.records()[0].result).toBe('failed:card-others-changed')
-  expect(d.compacts).toEqual([])
-})
 
 for (const [input, mode] of [
   ['{}', 'Manual'], ['{"language":null}', 'Manual'], ['{"language":"Turkish"}', 'Elle'],
@@ -1173,7 +1172,7 @@ for (const handoffFile of ['~user/x.md', 'notes/x.md', '', '   ']) {
   test('Durum varsayılan not yolunu gösterir / ' + JSON.stringify(handoffFile), { options: { handoffFile } }, async ($, on) => {
     engine(on, $)
     await start($)
-    expect((await command($, 'stopover')).text).toContain('Not dosyası ' + note)
+    expect((await command($, 'stopover')).text).toContain('Not dosyası ~/.claude/stopover/notes/work-0f884e03.md')
   })
 }
 
@@ -1186,19 +1185,20 @@ test('Özel eşik durum ve kartta geçerli', { options: { compactAt: 125000 } },
   expect(d.contexts[0]?.[0]).toContain('threshold 125000.')
 })
 
-for (const [env, handoffFile, expected] of [
-  [{ HOME: '/home/test/' }, '~', '/home/test'],
-  [{ HOME: '/home/test' }, '~/notes/x.md', '/home/test/notes/x.md'],
-  [{ HOME: 'C:\\Users\\a\\' }, '', 'C:\\Users\\a\\.claude\\stopover\\notes\\work-0f884e03.md'],
-  [{ USERPROFILE: 'C:\\Users\\a' }, '~/notes/x.md', 'C:\\Users\\a\\notes\\x.md'],
-  [{ HOME: 'C:\\Users\\a' }, 'C:\\Users\\a\\note.md', 'C:\\Users\\a\\note.md'],
-  [{ HOME: 'C:\\Users\\a' }, 'C:/Users/a/note.md', 'C:/Users/a/note.md'],
-  [{ HOME: 'C:\\Users\\a' }, '\\\\server\\share\\n.md', '\\\\server\\share\\n.md'],
+for (const [env, handoffFile, expected, shown] of [
+  [{ HOME: '/home/test/' }, '~', '/home/test', '~'],
+  [{ HOME: '/home/test' }, '~/notes/x.md', '/home/test/notes/x.md', '~/notes/x.md'],
+  [{ HOME: '/home/test' }, '/home/testing/x.md', '/home/testing/x.md', '/home/testing/x.md'],
+  [{ HOME: 'C:\\Users\\a\\' }, '', 'C:\\Users\\a\\.claude\\stopover\\notes\\work-0f884e03.md', '~\\.claude\\stopover\\notes\\work-0f884e03.md'],
+  [{ USERPROFILE: 'C:\\Users\\a' }, '~/notes/x.md', 'C:\\Users\\a\\notes\\x.md', '~\\notes\\x.md'],
+  [{ HOME: 'C:\\Users\\a' }, 'C:\\Users\\a\\note.md', 'C:\\Users\\a\\note.md', '~\\note.md'],
+  [{ HOME: 'C:\\Users\\a' }, 'C:/Users/a/note.md', 'C:/Users/a/note.md', 'C:/Users/a/note.md'],
+  [{ HOME: 'C:\\Users\\a' }, '\\\\server\\share\\n.md', '\\\\server\\share\\n.md', '\\\\server\\share\\n.md'],
 ] as const) {
-  test('Durum ve kart aynı yolu kullanır / ' + expected, { options: { handoffFile } }, async ($, on) => {
+  test('Durum ev dizinini kısaltır, kart tam yolu kullanır / ' + expected, { options: { handoffFile } }, async ($, on) => {
     const d = engine(on, $, env)
     await start($)
-    expect((await command($, 'stopover')).text).toContain(' ' + expected + ' ·')
+    expect((await command($, 'stopover')).text).toContain(' ' + shown + ' ·')
     if (handoffFile === '~') return
     await command($, 'stopover-compact')
     await d.clock.settle()
@@ -1252,13 +1252,14 @@ test('Klasör oluşturulamazsa tek satır hata verir', { options: { handoffFile:
 for (const changed of [false, true]) {
   test('YAML üstbilgisi ' + (changed ? 'değişirse özet durur' : 'korunursa kart eklenir'), async ($, on) => {
     const d = engine(on, $)
+    const edit = noteEditor(on, $, d)
     d.file = '---\nupdated: 2026-12-15\n---\n## B\nkoru\n'
     await start($)
     await command($, 'stopover-compact')
     await d.clock.settle()
     await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
-    d.file = d.file.replace('## B', heading + '\nYeni\n## B')
-    if (changed) d.file = d.file.replace('12-15', '12-16')
+    await edit('## B', heading + '\nYeni\n## B')
+    if (changed) await edit('12-15', '12-16')
     await finish($, verified())
     await d.clock.settle()
     expect(d.compacts).toHaveLength(changed ? 0 : 1)
@@ -1283,6 +1284,95 @@ for (const cause of ['izin', 'doğrulama', 'iCloud']) {
     if (cause === 'iCloud') expect(d.file).toBeUndefined()
     expect(d.records()[0].result).toContain('failed:')
     expect(d.toasts).toEqual(['Oturum notu doğrulanamadı. Oturum açık kaldı.'])
+    expect(d.compacts).toEqual([])
+  })
+}
+
+for (const [change, oldText, newText] of [
+  ['diğer kart silinirse', peer, ''],
+  ['diğer kartın anahtarı değişirse', '44f2bcda', 'cafe1234'],
+  ['giriş değişirse', 'Giriş', 'Yeni giriş'],
+] as const) {
+  for (const inside of [false, true]) {
+    test((inside ? 'Edit içinde ' : 'İki Edit arasında ') + change, async ($, on) => {
+      const d = engine(on, $)
+      const edit = noteEditor(on, $, d)
+      d.file = 'Giriş\n' + peer + heading + '\nA1'
+      await start($)
+      await command($, 'stopover-compact')
+      await d.clock.settle()
+      await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
+      expect((await edit('A1', 'A2')).result).toMatchObject({ newString: 'A2' })
+      if (inside) await edit(oldText, newText)
+      else d.file = d.file.replace(oldText, newText)
+      await edit('A2', 'A3')
+      await finish($, verified())
+      await d.clock.settle()
+      expect(d.records()[0].result).toBe(inside ? 'failed:card-others-changed' : 'compacted:summarizer')
+      expect(d.compacts).toHaveLength(inside ? 0 : 1)
+    })
+  }
+}
+
+test('Hata veren araçtan sonra not okunur ve araç hatası iletilir', async ($, on) => {
+  const d = engine(on, $)
+  d.file = peer + heading + '\nA1'
+  on('tool.call', { tool: 'Bash' }, () => {
+    d.file = heading + '\nA2'
+    throw Error('partial write')
+  })
+  await start($)
+  await command($, 'stopover-compact')
+  await d.clock.settle()
+  await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
+  // The test engine skips a throwing hook and reports the missing tool implementation.
+  const failure = await tool($).catch(error => String(error))
+  expect(failure).toContain('no implementation for tool.call')
+  d.file = peer + d.file
+  await finish($, verified())
+  await d.clock.settle()
+  expect(d.records()[0].result).toBe('failed:card-others-changed')
+  expect(d.compacts).toEqual([])
+})
+
+test('Başka oturumun araç çağrısı kart turuna yazılmaz', async ($, on) => {
+  const d = engine(on, $)
+  const edit = noteEditor(on, $, d)
+  d.file = peer + heading + '\nA1'
+  await start($)
+  await command($, 'stopover-compact')
+  await d.clock.settle()
+  await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
+  d.id = '44f2bcda-1234'
+  await edit(peer, '')
+  d.id = id
+  await edit('A1', 'A2')
+  await finish($, verified())
+  await d.clock.settle()
+  expect(d.records()[0].result).toBe('compacted:summarizer')
+})
+
+for (const pre of [true, false]) {
+  test('Araçtan ' + (pre ? 'önce' : 'sonra') + ' okuma başarısızsa tüm tur karşılaştırılır', async ($, on) => {
+    const d = engine(on, $)
+    const edit = noteEditor(on, $, d)
+    on('tool.call', { tool: 'Bash' }, () => {
+      d.readError = !pre
+      return { result: { stdout: 'ok', stderr: '', interrupted: false } }
+    })
+    d.file = peer + heading + '\nA1'
+    await start($)
+    await command($, 'stopover-compact')
+    await d.clock.settle()
+    await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
+    d.readError = pre
+    expect((await tool($)).result).toMatchObject({ stdout: 'ok' })
+    d.readError = false
+    d.file = d.file.replace(peer, '')
+    await edit('A1', 'A2')
+    await finish($, verified())
+    await d.clock.settle()
+    expect(d.records()[0].result).toBe('failed:card-others-changed')
     expect(d.compacts).toEqual([])
   })
 }
@@ -1377,6 +1467,28 @@ test('Odaktan kopyalanan işaretler değişmemiş kartı doğrulamaz', async ($,
 })
 
 for (const action of ['compact', 'handoff']) {
+  for (const own of [false, true]) {
+    test('Doğrulamadan sonra ' + (own ? 'kendi kartı' : 'diğer kart') + ' silinirse / ' + action, async ($, on) => {
+      const d = engine(on, $)
+      d.file = peer
+      await start($)
+      await command($, 'stopover-' + action)
+      await d.clock.settle()
+      await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
+      const block = heading + '\nYeni'
+      d.file += block
+      d.afterNoteRead = () => {
+        d.afterNoteRead = undefined
+        d.file = own ? peer : block
+      }
+      await finish($, action === 'compact' ? verified() : handedOff)
+      await d.clock.settle()
+      expect(action === 'compact' ? d.compacts.length : d.clears.length).toBe(own ? 0 : 1)
+      if (own) expect(d.records()[0].result).toBe(action === 'compact' ? 'failed:card' : 'skipped:clear')
+      else if (action === 'compact') expect(d.records()[0].result).toBe('compacted:summarizer')
+    })
+  }
+
   test('Doğrulamadan sonra başka oturum kart ekleyebilir / ' + action, async ($, on) => {
     const d = engine(on, $)
     await start($)

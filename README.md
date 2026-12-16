@@ -1,8 +1,12 @@
-# Stopover 0.2.0
+# Stopover 1.0.0
+
+<img src=".claude-plugin/icon.png" width="88" alt="">
 
 Stopover is a Claude Code plugin for long sessions. Before a conversation gets compacted or cleared, it has Claude write a short session note to a Markdown file. It checks that note on disk, and only after that does it compact or start a new session. The note can be any file you like, for example a note in your Obsidian vault.
 
 Without it, a long session ends in one of two ways. Claude Code's automatic compaction kicks in at a moment you didn't choose, or you run `/clear` and lose the thread. Stopover makes that moment predictable and leaves a record you can read later.
+
+![Stopover in a terminal session: the row above the prompt passes the threshold, /stopover-compact writes the session note, checks it and compacts the conversation](assets/demo.gif)
 
 ## What you get
 
@@ -154,13 +158,14 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 
 MIT. See [LICENSE](LICENSE).
 
-## 0.2.0
+## 1.0.0
 
-- Thresholds follow the engine's compaction window, so Stopover acts before Claude Code's own auto-compaction.
-- Sessions sharing a note no longer cancel each other's compaction.
-- New session sections go at the top of the note.
-- `~` in note paths, Windows paths, notes with BOM or CRLF line endings, iCloud placeholders.
-
-## 0.1.0
-
-- Verified session notes, handoff after `/clear`, optional automatic compaction, local audit log.
+- First public release.
+- Claude writes a session note, and Stopover checks it on disk before it compacts or hands off. After `/clear`, the saved section comes back as hidden context.
+- Auto mode follows Claude Code's own compaction window, so the note gets written before the engine's auto-compaction starts.
+- Sessions that share a note keep separate sections, newest first.
+- Other sessions can rewrite or archive their own sections in a shared note while a card is being written. Only changes made by this session's own tool calls are checked.
+- Notes in an Obsidian vault work: frontmatter and links stay as they are, and iCloud placeholders are handled.
+- Note paths can use `~`. Windows paths and notes with BOM or CRLF line endings work.
+- The status line shortens paths under your home folder to `~`.
+- Local audit log. No network requests.

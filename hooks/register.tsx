@@ -33,6 +33,11 @@ async function home($: EngineInterface, relative: string) {
   return relative ? root + separator + relative.replace(/[\\/]/g, separator) : root || separator
 }
 
+async function shown($: EngineInterface, path: string) {
+  const root = await home($, '').catch(() => '')
+  return root.length > 1 && (path === root || path.startsWith(root) && /[\\/]/.test(path.charAt(root.length))) ? '~' + path.slice(root.length) : path
+}
+
 function storage($: EngineInterface, file: string) {
   return home($, '.claude/stopover/' + file)
 }
@@ -304,7 +309,7 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     const path = await handoffFile($, app)
     const closing = kind === 'handoff'
     const instruction = cardPrompt(path, id, u.context.tokens, threshold(u, app.config, engine), closing, focus)
-    const card: Card = { ...job, requestedAt, attempt, path, before: '', instruction, text: closing ? t.closing : t.card,
+    const card: Card = { ...job, requestedAt, attempt, path, before: '', windows: [], instruction, text: closing ? t.closing : t.card,
       inline: false, relay: false, injected: false }
     if (app.preparing !== job) return t.cancelled
     app.preparing = undefined
@@ -388,7 +393,7 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
     const key = ownedCardKey(card.before, heading, state.cardKey, id)
     if (!key) return void await stop($, app, card, 'failed:card-owner', t.cardFailed)
     const knownKey = state.cardKey ?? (key === id.slice(0, 8) ? key : undefined)
-    const { block, error } = verifyCard(card.before, text, heading, knownKey)
+    const { block, error } = verifyCard(card.before, text, heading, knownKey, card.windows)
     if (error !== undefined) return void await stop($, app, card, error, t.cardFailed)
     if (mismatch(block, attempt.tokensBefore)) await audit($, attempt, 'card:numbers-mismatch')
     const reason = await blocked($, app, card)
@@ -396,18 +401,16 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
     await change($, id, s => ({ ...s, cardKey: key }))
     if (app.card !== card) return
     if (kind === 'handoff') {
-      await clear($, app, card, text, block, await $.clock.now(), 0)
+      await clear($, app, card, block, await $.clock.now(), 0)
       return
     }
     const capture = attempt.capture
     if (!capture || !await intact($, capture)) return void await stop($, app, card, 'failed:snapshot', t.snapshotFailed)
     if (app.card !== card) return
     const latest = await $.fs.read(path)
-    const failure = recheckCard(text, latest, block)
+    const failure = recheckCard(latest, block)
     if (failure) return void await stop($, app, card, failure, t.cardFailed)
     if (app.card !== card) return
-    // The desktop queue must also protect cards added since the turn started.
-    card.before = latest
     app.card = undefined
     await compact($, app, { card, block, capture, instructions: instructions(card.focus, block, capture), direct: false })
   } catch (error) {
@@ -416,18 +419,14 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
   }
 }
 
-async function clear($: EngineInterface, app: Stopover, card: Card, text: string, block: string, start: number, index: number) {
+async function clear($: EngineInterface, app: Stopover, card: Card, block: string, start: number, index: number) {
   const t = messages[app.language]
   try {
     if (app.card !== card) return
     const reason = await blocked($, app, card)
     if (reason) return void await stop($, app, card, 'skipped:clear', reason)
     const latest = await $.fs.read(card.path)
-    const failure = recheckCard(text, latest, block)
-    if (failure) {
-      await stop($, app, card, failure === 'failed:card-others-changed' ? failure : 'skipped:clear', t.cardFailed)
-      return
-    }
+    if (recheckCard(latest, block)) return void await stop($, app, card, 'skipped:clear', t.cardFailed)
     if (await $.session.id() !== card.id || app.card !== card) return
     app.handoff = { attempt: card.attempt, requestedAt: card.requestedAt, reminder: 'Handoff note: ' + card.path + '\n' + block }
     try { await $.command.run({ command: 'clear' }) }
@@ -443,7 +442,7 @@ async function clear($: EngineInterface, app: Stopover, card: Card, text: string
       return
     }
     const delay = Math.max(0, start + next - await $.clock.now())
-    $.clock.after(delay, () => clear($, app, card, latest, block, start, index + 1))
+    $.clock.after(delay, () => clear($, app, card, block, start, index + 1))
   } catch (error) {
     debug($, '/clear', error)
     await stop($, app, card, 'failed:clear', t.clearFailed)
@@ -546,11 +545,7 @@ async function queuedCompact($: EngineInterface, app: Stopover, mark: string, ru
   app.pendingCompact = req
   try {
     const { card } = req
-    const failure = recheckCard(card.before, await $.fs.read(card.path), req.block)
-    if (failure === 'failed:card-others-changed') {
-      await stop($, app, card, failure, t.cardFailed)
-      return skip
-    }
+    const failure = recheckCard(await $.fs.read(card.path), req.block)
     if (failure || !await intact($, req.capture) || await blocked($, app, card, true)) {
       await stop($, app, card, 'skipped:command', t.cancelled)
       return skip
@@ -676,6 +671,16 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', async ($, e, next) => {
+    const card = app.card
+    if (card && card.id === await $.session.id() && app.card === card) {
+      const pre = await $.fs.read(card.path).catch(() => undefined)
+      try { return await next(e) }
+      finally {
+        const post = await $.fs.read(card.path).catch(() => undefined)
+        if (pre === undefined || post === undefined) card.windows = undefined
+        else if (pre !== post) card.windows?.push({ pre, post })
+      }
+    }
     if (busy(app)) return next(e)
     const id = await $.session.id()
     const s = await getState($, id)
@@ -846,7 +851,7 @@ export const register: Register = (on, options) => {
     const state = await getState($, id)
     const { u, now, engine } = await measure($, app, id)
     const m = meter(u, now, app.config, app.language, engine)
-    const text = [m.text, t.mode[state.mode ?? app.config.mode], t.file + ' ' + await handoffFile($, app),
+    const text = [m.text, t.mode[state.mode ?? app.config.mode], t.file + ' ' + await shown($, await handoffFile($, app)),
       t.history, ...await history($)].join(' · ').replace(/[\r\n]+/g, ' ')
     return { text, isTextDisplayOnly: true }
   }).catch(($, _e, next) => {
