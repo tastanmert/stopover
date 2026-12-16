@@ -129,6 +129,16 @@ async function measure($: EngineInterface, app: Stopover, id: string) {
   return { u, now, engine, nearCompact }
 }
 
+async function hasActiveAgents($: EngineInterface) {
+  try {
+    return (await $.agent.list()).some(agent =>
+      agent.kind === 'local_agent' && (agent.taskStatus === 'running' || agent.taskStatus === 'pending'))
+  } catch (error) {
+    debug($, 'agent.list', error)
+    return false
+  }
+}
+
 function busy(app: Stopover) {
   return !!(app.preparing || app.card || app.pendingCompact || app.queued)
 }
@@ -232,9 +242,10 @@ async function fire($: EngineInterface, app: Stopover, job: NonNullable<Stopover
     if (await $.session.id() !== job.id || job.generation !== app.generation) return
     const { u, now, engine, nearCompact } = await measure($, app, job.id)
     const elapsed = now - job.plannedAt
+    const agentBusy = !nearCompact && await hasActiveAgents($)
     const status = (await $.session.info()).state?.status
     const shellBusy = !nearCompact && app.shells.get(job.id)?.size
-    const occupied = app.tools || shellBusy || (status !== undefined && status !== 'idle')
+    const occupied = app.tools || shellBusy || agentBusy || (status !== undefined && status !== 'idle')
     if (job.generation !== app.generation) return
     const timedOut = job.busySince !== undefined && now - job.busySince >= 10 * MINUTE
     if (timedOut || (elapsed > 2 * MINUTE && (!occupied || job.busySince === undefined))) {
@@ -691,7 +702,7 @@ export const register: Register = (on, options) => {
         app.gated = undefined
         await change($, id, state => ({ ...state, gateDisabled: false }))
       } else if (!s.gateDisabled && n !== undefined && n >= gateAt(u, app.config, engine) &&
-          !app.gated && !busy(app) && (!app.shells.get(id)?.size || nearCompact)) {
+          (nearCompact || (!await hasActiveAgents($) && !app.shells.get(id)?.size)) && !app.gated && !busy(app)) {
         app.gated = true
         await change($, id, state => ({ ...state, gateDisabled: true }))
         return { deny: 'Stopover: context is at ' + n + ' tokens. Do not start new tool calls. Finish this answer in a few sentences. Tell the user in one short sentence that Stopover will save the session note and compact.' }

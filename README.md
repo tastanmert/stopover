@@ -1,4 +1,4 @@
-# Stopover 1.0.1
+# Stopover 1.0.2
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -98,7 +98,7 @@ Point `handoffFile` at a note in your vault:
 Stopover reads the engine's real compaction window. On a model with a 1M context window, Claude Code may still compact at about 367K tokens, and Stopover sizes its thresholds from that figure.
 
 1. Once the context passes the threshold, Stopover waits for a quiet moment: at least two idle minutes, within the last ten minutes of the prompt cache. With the one-hour cache that is about 50 minutes after your last message. With the five-minute cache it is right after Claude finishes.
-2. If you keep working, a tool gate opens a bit later: at 140% of the threshold, 70% of the window, or 25,000 tokens before Claude Code's own auto-compaction, whichever comes first. The gate blocks one tool call and asks Claude to wrap up. Then Stopover writes the note and compacts. A background shell normally delays the gate, but not in those last 25,000 tokens.
+2. The tool gate opens 40,000 tokens before Claude Code's own auto-compaction. If that point is unknown, it opens at 140% of the threshold or 85% of the window, whichever comes first. The gate blocks one tool call and asks Claude to wrap up. Then Stopover writes the note and compacts. Background shells and agents delay the gate until they finish or Claude Code is within 25,000 tokens of auto-compaction.
 3. Stopover runs at most two automatic rounds before you send another message. If you start typing or press Dismiss, a scheduled run is cancelled.
 
 When Claude Code compacts on its own, Stopover leaves that summary alone. Afterwards it adds the snapshot path to your next message so Claude can recover details.
@@ -158,6 +158,11 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.0.2
+
+- The tool gate now waits until 40,000 tokens before Claude Code's own auto-compaction, so long turns are not cut off early.
+- Background agents now count as busy work: the gate and automatic compaction wait for them, like background shells.
 
 ## 1.0.1
 

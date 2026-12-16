@@ -52,13 +52,24 @@ test('Pencere sıfırsa veya yoksa yapılandırılan eşik geçerli', () => {
   }
 })
 
-test('Motor özetinden önce kart için 60K, kapı için 25K kalır', () => {
+test('Motor özetinden önce kart için 60K, kapı için 40K kalır', () => {
   const u = usage(200000)
   const engine = { window: 400000, engineAt: 260000 }
   expect(threshold(u, defaults, engine)).toBe(200000)
-  expect(gateAt(u, defaults, engine)).toBe(235000)
+  expect(gateAt(u, defaults, engine)).toBe(220000)
   expect(planAt(u, 0, defaults, 0, false, engine)).toBe(50 * MINUTE)
   expect(meter(u, 0, defaults, 'tr', engine).row).toContain('eşik 200K')
+})
+
+test('Motor özeti biliniyorsa kapı pencere ve eşik oranlarını kullanmaz', () => {
+  const u = usage(600000)
+  const large = { window: 1_000_000, engineAt: 967_000 }
+  const small = { window: 400_000, engineAt: 367_000 }
+  const config = settings({ compactAt: 600000 })
+  expect(threshold(u, config, large)).toBe(600000)
+  expect(gateAt(u, config, large)).toBe(927000)
+  expect(threshold(u, defaults, small)).toBe(240000)
+  expect(gateAt(u, defaults, small)).toBe(327000)
 })
 
 test('Etkin eşik, soğuk önbellek ve iki TTL', () => {

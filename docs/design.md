@@ -1,4 +1,4 @@
-# Stopover 1.0.1 design
+# Stopover 1.0.2 design
 
 Stopover aims to manage long Claude Code sessions without disrupting the user, following the official guidance to run `/compact` while the cache is warm and save a note and run `/clear` when the work is done. The interface uses the user's language (`tr` or `en`).
 
@@ -26,8 +26,8 @@ Other tuning values are internal constants (see below).
 
 - Stopover measures the compaction window locally with `$.session.usage({ breakdown: 'summary' })` when the session starts, when it loads, and after each successful compaction. It caches the result for one minute per session and retries after 30 seconds if the read fails. The first value at session start may be the model default if account settings have yet to load. After the cache expires, Stopover refreshes it on the first use.
 - `W` is `context.breakdown.rawMaxTokens`. If the measurement fails or the field is absent, Stopover uses `context.window`. If engine auto-compaction is enabled, Stopover uses `autoCompactThreshold` for `engineAt`.
-- The effective threshold is `threshold = min(compactAt, floor(W * 0.6), engineAt - 60000)`.
-- The tool gate activates at `gateAt = max(threshold, min(threshold * 1.4, W * 0.7, engineAt - 25000))`. In both formulas, omit any term that depends on an unknown `W` or `engineAt`.
+- The effective threshold is `threshold = min(compactAt, floor(W * 0.6), engineAt - 60000)`. Omit terms that depend on an unknown `W` or `engineAt`.
+- When `engineAt` is known, the tool gate activates at `gateAt = max(threshold, engineAt - 40000)`. Otherwise it activates at `gateAt = max(threshold, min(threshold * 1.4, W * 0.85))`. If `W` is unknown or nonpositive, use `max(threshold, threshold * 1.4)`.
 - An automatic card requires `tokens >= threshold` and a warm cache with at most 10 minutes remaining. The normal flow waits for at least two minutes of idle time. This wait is sufficient for a five-minute cache.
 - Compaction does not start if the job is more than 120 seconds past its original scheduled time. Stopover suggests a handoff in the banner and logs `skipped:late`. Rescheduling keeps the original time for this check.
 - Stopover runs at most two consecutive automatic card turns with compaction between user messages. After that, it only shows the banner.
@@ -111,7 +111,7 @@ For `auto` and unmarked `manual` events, Stopover reads the transcript and prepa
 
 ### 6. Tool gate (auto mode only)
 
-A gate episode begins when the context reaches `gateAt`. During that episode, `tool.call` can return a denial at most once. Tool calls pass through while Stopover writes a card or compacts the session. They also pass through while a background shell command is running, unless `engineAt` is known and `tokens >= engineAt - 25000`. The limit on consecutive automatic jobs also applies to the gate.
+A gate episode begins when the context reaches `gateAt`. During that episode, `tool.call` can return a denial at most once. Tool calls pass through while Stopover writes a card or compacts the session. A running background shell or a running or pending background agent delays the gate, unless `engineAt` is known and `tokens >= engineAt - 25000`. The limit on consecutive automatic jobs also applies to the gate.
 
 The denial message is "Stopover: context is at `<N>` tokens. Do not start new tool calls. Finish this answer in a few sentences. Tell the user in one short sentence that Stopover will save the session note and compact."
 
@@ -121,7 +121,7 @@ After a denial, `gateDisabled` stays set. If the flow ends with `failed:*` or `s
 
 At the end of a turn, if the context and cache meet the requirements, Stopover writes and verifies the card, then starts compaction. If the user types or clicks Dismiss (Vazgeç) in the banner, Stopover cancels the pending job.
 
-Stopover delays the job for up to 10 minutes while the session is busy or a background shell command is running. If `engineAt` is known and `tokens >= engineAt - 25000`, a background shell command alone does not delay the job. If the 10 minutes expire, Stopover logs `skipped:busy` and shows the banner. If the session becomes idle sooner, Stopover checks how late the job is against its original scheduled time before starting it.
+Stopover delays the job for up to 10 minutes while the session is busy, a background shell is running, or a background agent is running or pending. If `engineAt` is known and `tokens >= engineAt - 25000`, Stopover ignores background shells and agents for this check. If the 10 minutes expire, Stopover logs `skipped:busy` and shows the banner. If the session becomes idle sooner, Stopover checks how late the job is against its original scheduled time before starting it.
 
 ### 8. Audit log
 

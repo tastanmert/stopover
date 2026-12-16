@@ -1,6 +1,6 @@
 {
   "name": "stopover-relay",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Attaches hidden instructions to Stopover prompts and returns verified session notes during compaction.",
   "author": {
     "name": "tastanmert",

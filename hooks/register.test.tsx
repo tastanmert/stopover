@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, EngineCall } from 'claude-code/testing'
-import type { On, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
+import type { AgentInfo, On, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
 import { MINUTE, SUMMARY } from './logic'
 import { register } from '../relay/hooks/register'
 
@@ -33,6 +33,11 @@ const summary = {
   memoryFiles: [], mcpTools: [], agents: [], apiUsage: null,
 }
 
+const backgroundAgent = {
+  id: 'a1', description: 'test', type: 'Explore', kind: 'local_agent', status: 'running', taskStatus: 'running',
+  label: 'test', startTime: 0, cwd: '/work', tokenCount: 0, tokenSamples: [], hasRow: false,
+} satisfies AgentInfo
+
 const root = '/home/test/.claude/stopover/'
 const note = root + 'notes/work-0f884e03.md'
 const logPath = root + 'log.jsonl'
@@ -43,6 +48,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   const u: SessionUsage = { startedAt: 0, rateLimits: [], context: { window: 1000000 } }
   const data = {
     breakdown: undefined as SessionUsage['context']['breakdown'], breakdownCalls: 0, breakdownError: false,
+    agents: [] as AgentInfo[],
     id, clock, u, draft: '', cwd: '/work', drop: false, stripContext: false, skipHook: false,
     replaceTranscript: false, toasts: [] as string[], transcript: '/work/main.jsonl',
     source: JSON.stringify({ type: 'user', message: { content: 'keep this' } }), range: [] as (number | undefined)[],
@@ -85,6 +91,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   on('session.info', () => ({ value: {
     transcriptPath: data.transcript, ...(data.status ? { state: { status: data.status } } : {}),
   } }))
+  on('agent.list', () => ({ value: data.agents }))
   on('session.compact', (_, e, next) => {
     if (next.origin.plugin === 'stopover' && data.onCompact) return data.onCompact(e)
     if (data.replaceTranscript) data.source = JSON.stringify({ type: 'user', message: { content: 'after compact' } })
@@ -203,10 +210,10 @@ for (const compactAt of [250000, 400000]) {
       const ui = await $.ui.mount(site)
       expect(await shown(ui)).toContain('eşik 240K')
       await ui.unmount()
-      d.measure(279999)
+      d.measure(326999)
       expect((await tool($)).deny).toBeUndefined()
-      d.measure(280000)
-      expect((await tool($)).deny).toContain('280000 tokens')
+      d.measure(327000)
+      expect((await tool($)).deny).toContain('327000 tokens')
       await finish($)
       await d.clock.settle()
       expect(d.contexts[0]?.[0]).toContain('threshold 240000.')
@@ -243,7 +250,7 @@ test('Araç çağrıları özet penceresini bir dakika paylaşır', auto, async 
   d.breakdown = summary
   await start($)
   expect(d.breakdownCalls).toBe(1)
-  d.measure(280000)
+  d.measure(327000)
   d.breakdown = undefined
   await d.clock.advance(MINUTE - 1)
   expect((await tool($)).deny).toBeDefined()
@@ -306,11 +313,23 @@ for (const enabled of [true, false]) {
       expect((await tool($)).deny).toBeUndefined()
       expect((await command($, 'stopover')).text).toContain('eşik 240K')
       await $.classic.Stop({ session_id: id, stop_hook_active: false, background_tasks: [] })
-      d.measure(280000)
+      d.measure(336000)
       expect((await tool($)).deny).toBeDefined()
     }
   })
 }
+
+test('Çalışan arka plan ajanı kapıyı son 25K kalana kadar erteler', auto, async ($, on) => {
+  const d = engine(on, $)
+  bash(on)
+  d.breakdown = summary
+  await start($)
+  d.agents = [backgroundAgent]
+  d.measure(341999)
+  expect((await tool($)).deny).toBeUndefined()
+  d.measure(342000)
+  expect((await tool($)).deny).toContain('342000 tokens')
+})
 
 test('Kapı model turunda bir kez reddeder ve kart araçlarını geçirir', auto, async ($, on) => {
   const d = engine(on, $)
@@ -557,10 +576,10 @@ test('Küçük pencerede kapı etkin eşiği izler', auto, async ($, on) => {
   d.u.context.window = 200000
   await start($)
   d.status = 'busy'
-  d.measure(139999)
+  d.measure(167999)
   expect((await tool($)).deny).toBeUndefined()
-  d.measure(140000)
-  expect((await tool($)).deny).toContain('140000')
+  d.measure(168000)
+  expect((await tool($)).deny).toContain('168000')
 })
 
 test('Always eşik altında bağlamı düğmesiz gösterir', { options: { meter: 'always', mode: 'auto', language: 'tr' } }, async ($, on) => {
@@ -740,6 +759,24 @@ test('Meşgul oturum ve arka plan komutu bitince ertelenen iş başlar', auto, a
   await $.classic.Stop({ session_id: id, stop_hook_active: false, background_tasks: [] })
   await d.clock.advance(10000)
   expect(d.prompts).toHaveLength(1)
+})
+
+test('Planlı otomatik iş arka plan ajanı bitince başlar', auto, async ($, on) => {
+  const d = engine(on, $)
+  d.measure(300000)
+  await start($)
+  await finish($)
+  d.agents = [{ ...backgroundAgent, taskStatus: 'pending' }]
+  await d.clock.advance(50 * MINUTE)
+  expect(d.prompts).toEqual([])
+  d.agents = [backgroundAgent]
+  await d.clock.advance(10000)
+  expect(d.prompts).toEqual([])
+  d.agents = [{ ...backgroundAgent, taskStatus: 'completed' }]
+  await d.clock.advance(10000)
+  expect(d.prompts).toHaveLength(1)
+  await completeCard($, d)
+  expect(d.compacts).toHaveLength(1)
 })
 
 test('Sürüm çakışmasını tekrar dener, günlük 2000 satır ve durum son 5 satırla sınırlı', async ($, on) => {

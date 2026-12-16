@@ -1,6 +1,6 @@
 {
   "name": "stopover",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Saves and verifies a session note before compacting or clearing a Claude Code conversation.",
   "author": {
     "name": "tastanmert",

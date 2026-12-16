@@ -72,9 +72,10 @@ export function shellOverrideAt(engine?: EngineLimits) {
 }
 
 export function gateAt(u: SessionUsage, s: Settings, engine?: EngineLimits) {
-  const window = engine?.window ?? u.context.window
   const limit = threshold(u, s, engine)
-  return Math.max(limit, Math.min(limit * 1.4, window > 0 ? window * 0.7 : Infinity, shellOverrideAt(engine)))
+  if (engine?.engineAt !== undefined) return Math.max(limit, engine.engineAt - 40000)
+  const window = engine?.window ?? u.context.window
+  return Math.max(limit, Math.min(limit * 1.4, window > 0 ? window * 0.85 : Infinity))
 }
 
 export function meter(u: SessionUsage, now: number, s: Settings, language: Language, engine?: EngineLimits) {
