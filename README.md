@@ -1,4 +1,4 @@
-# Stopover 1.0.2
+# Stopover 1.0.3
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -41,20 +41,27 @@ claude plugin install stopover@stopover
 
 Stopover starts in manual mode: it shows the status row and responds to its commands, and does nothing on its own. To let it compact for you, run `/stopover auto` in a session or set `mode` to `auto` (see Settings).
 
+## Using the status row
+
+Near the threshold the row above the prompt has Compact, Hand off and Dismiss buttons. Choose Settings to change the default mode or threshold for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the limit for the current window. Choose Settings again to close the panel.
+
+Pause in this session stops automatic compaction and the tool gate until you choose Resume. You can still compact or hand off manually. Save note updates the note and leaves the conversation open.
+
+The row shows when Stopover plans to compact or what it's waiting for. If there's room, the panel shows the last three log entries. To keep Settings visible below the threshold, set `meter` to `always` in `/config`.
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
 | `/stopover` | Shows context size, threshold, cache time, mode, note path and the last five log entries. |
 | `/stopover auto` or `/stopover manual` | Switches the mode for this session only. |
+| `/stopover-note` | Writes and verifies the note without compacting or clearing the conversation. |
 | `/stopover-compact [focus]` | Writes the note, verifies it, then compacts. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
 | `/stopover-handoff` | Writes the note, verifies it, then clears the session. The saved section is attached to your first message in the new session. |
 
-The status row has Compact, Hand off and Dismiss buttons for the same actions.
-
 ## Settings
 
-Set them in the plugin's options under `/plugin`, or in `~/.claude/settings.json`:
+You can also change Stopover's settings in `/config` or under `/plugin`. To edit `~/.claude/settings.json` directly, use this format.
 
 ```json
 {
@@ -74,7 +81,7 @@ Set them in the plugin's options under `/plugin`, or in `~/.claude/settings.json
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `manual` | `auto` lets Stopover write the note and compact on its own. `manual` only shows the row and runs commands. |
-| `meter` | `threshold` | `always` also shows a context row without buttons below the threshold and after dismissal. |
+| `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
 | `compactAt` | `250000` | Token count at which Stopover starts. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
@@ -116,6 +123,7 @@ Results you may see in the log:
 
 | Result | Meaning |
 | --- | --- |
+| `saved:note` | Stopover verified the note and left the conversation open. |
 | `compacted:direct` | Note verified. The relay handed the note and snapshot to the engine directly. |
 | `compacted:summarizer` | Note verified. Claude Code's summarizer compacted with Stopover's instructions. The desktop app takes this path. |
 | `cleared` | Handoff finished and the session was cleared. |
@@ -158,6 +166,13 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.0.3
+
+- Settings above the prompt lets you change the default mode and compaction threshold. The panel also shows recent activity.
+- You can pause automatic compaction for the current session and resume it later.
+- Save note and `/stopover-note` update the note without ending the session.
+- The status row shows the time left until compaction or the reason for a delay.
 
 ## 1.0.2
 

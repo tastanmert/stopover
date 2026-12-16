@@ -1,8 +1,10 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine, EngineCall } from 'claude-code/testing'
-import type { AgentInfo, On, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
+import type { AgentInfo, ConfigSetArgs, EngineInterface, On, StateAddress, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
+import type { StopoverSession } from '../types'
 import { MINUTE, SUMMARY } from './logic'
 import { register } from '../relay/hooks/register'
+import { register as registerStopover } from './register'
 
 const withRelay = { plugins: [{ name: 'stopover-relay', register }] }
 
@@ -52,7 +54,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     id, clock, u, draft: '', cwd: '/work', drop: false, stripContext: false, skipHook: false,
     replaceTranscript: false, toasts: [] as string[], transcript: '/work/main.jsonl',
     source: JSON.stringify({ type: 'user', message: { content: 'keep this' } }), range: [] as (number | undefined)[],
-    disk: new Map<string, string>(), version: 1, corrupt: false, writeError: false, logTries: 0, conflicts: 0,
+    logReads: 0, disk: new Map<string, string>(), version: 1, corrupt: false, writeError: false, logTries: 0, conflicts: 0,
     records() { return (this.disk.get(logPath) ?? '').split('\n').filter(Boolean).map(line => JSON.parse(line)) },
     onCompact: undefined as ((e: SessionCompactInput) => Promise<SessionCompactResult>) | undefined,
     contexts: [] as (readonly string[] | undefined)[],
@@ -115,6 +117,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   on('fs.stat', (_, e) => ({ value: { kind: 'file', isLink: false, mtimeMs: 0,
     size: e.path === data.transcript ? data.source.length : data.disk.get(e.path)?.length ?? 0, version: data.version } }))
   on('fs.read', (_, e) => {
+    if (e.path === logPath) data.logReads++
     if (e.path === '/home/test/.claude/settings.json') return data.language === undefined ? { deny: 'read' } : { value: data.language }
     if (e.path === note && data.readError) return { deny: 'read' }
     if (e.path === data.transcript) {
@@ -148,6 +151,31 @@ const site = { plugin: 'stopover', component: 'AbovePrompt', surface: 'desktop',
   hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 1, bodyColumns: 110,
   scroll: { offset: 0, bodyRows: 1 }, view: {},
 } } as const
+
+const panel = { ...site, props: { ...site.props, maxRows: 4 } }
+function config(on: On, deny?: string) {
+  const writes: ConfigSetArgs[] = []
+  const provider = { plugin: 'stopover', tier: 'user' } as const
+  on('config.list', () => ({ value: [
+    { key: 'other.compactAt', label: '', kind: 'number', value: 0, provider: { ...provider, plugin: 'other' }, isLocked: false },
+    { key: 'stopover@test.compactAt', label: 'Limit', kind: 'number', value: 250000, provider, isLocked: false },
+    { key: 'stopover@test.mode', label: 'Mode', kind: 'choice', options: ['manual', 'auto'], value: 'manual', provider, isLocked: false },
+  ] }))
+  on('config.set', (_, e) => {
+    writes.push({ key: e.key, value: e.value })
+    return deny ? { deny } : { value: e.value }
+  })
+  return writes
+}
+
+function sessionChanges(on: On) {
+  const changes: StopoverSession[] = []
+  on('state.set', { plugin: 'stopover', key: 'session' }, (_, e, next) => {
+    if (e.key === 'session' && e.value) changes.push(e.value.value)
+    return next(e)
+  })
+  return changes
+}
 
 const plugin = { kind: 'plugin', name: 'stopover' } as const
 const auto = { options: { mode: 'auto' } }
@@ -538,7 +566,7 @@ test('Özel yol, dilin İngilizceye düşmesi ve yalnız eşleşen istem', { opt
   d.language = '{bad'
   d.measure(260000)
   await start($)
-  expect(d.commands).toEqual(['stopover', 'stopover-compact', 'stopover-handoff'])
+  expect(d.commands).toEqual(['stopover', 'stopover-compact', 'stopover-handoff', 'stopover-note'])
   await command($, 'stopover-compact')
   await d.clock.settle()
   const text = 'Stopover: updating the session note, then compacting.'
@@ -582,7 +610,7 @@ test('Küçük pencerede kapı etkin eşiği izler', auto, async ($, on) => {
   expect((await tool($)).deny).toContain('168000')
 })
 
-test('Always eşik altında bağlamı düğmesiz gösterir', { options: { meter: 'always', mode: 'auto', language: 'tr' } }, async ($, on) => {
+test('Always eşik altında bağlamı ve yalnız Ayarlar düğmesini gösterir', { options: { meter: 'always', mode: 'auto', language: 'tr' } }, async ($, on) => {
   const d = engine(on, $)
   d.breakdown = summary
   await start($)
@@ -590,7 +618,455 @@ test('Always eşik altında bağlamı düğmesiz gösterir', { options: { meter:
   await d.clock.advance(2 * MINUTE)
   const ui = await $.ui.mount(site)
   expect(await shown(ui)).toBe('Stopover · Bağlam 45K / eşik 240K · önbellek 58 dk · Otomatik')
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
+  await ui.unmount()
+})
+
+for (const surface of ['desktop', 'terminal', 'mobile'] as const) {
+  test('Ayarlar paneli açılır ve kapanır / ' + surface, { options: { meter: 'always' } }, async ($, on) => {
+    const d = engine(on, $)
+    await start($)
+    d.measure(45000)
+    const ui = await $.ui.mount({ ...panel, surface })
+    expect((await ui.find({ key: 'settings' }))?.text).toBe('Ayarlar')
+    await ui.press({ key: 'settings' })
+    for (const text of ['Otomatik', 'Manuel', '150K', '250K', '400K', '600K', 'Bu oturumda duraklat', 'Not yaz']) {
+      expect(await ui.find({ type: 'Button', text })).toBeDefined()
+    }
+    expect((await ui.find({ key: 'manual' }))?.props.variant).toBe('primary')
+    expect((await ui.find({ key: 'threshold-250000' }))?.props.variant).toBe('primary')
+    await ui.press({ key: 'settings' })
+    expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
+    await ui.unmount()
+  })
+}
+
+for (const maxRows of [1, 2, 3, 4]) {
+  test('Panel satır sınırına uyar / ' + maxRows, async ($, on) => {
+    const d = engine(on, $)
+    await start($)
+    d.measure(288000)
+    d.disk.set(logPath, ['old', 'first', 'second', 'third'].map(result => JSON.stringify({
+      at: '2026-12-17T01:30:00Z', kind: 'manual', result, tokensBefore: 288000, tokensAfter: 44000,
+    })).join('\n'))
+    const ui = await $.ui.mount({ ...site, props: { ...site.props, maxRows } })
+    await ui.press({ key: 'settings' })
+    expect(!!await ui.find({ key: 'auto' })).toBe(maxRows >= 2)
+    expect(!!await ui.find({ key: 'pause' })).toBe(maxRows >= 3)
+    const text = await shown(ui)
+    expect(text.includes('manual old')).toBe(false)
+    for (const result of ['first', 'second', 'third']) {
+      expect(text.includes('manual ' + result + ' 288K → 44K')).toBe(maxRows >= 4)
+    }
+    await ui.unmount()
+  })
+}
+
+for (const surface of ['mobile', 'vscode', 'terminal'] as const) {
+  test('Dar panel satırları öncelik sırasıyla açar / ' + surface, async ($, on) => {
+    const d = engine(on, $)
+    d.measure(300000)
+    d.disk.set(logPath, JSON.stringify({ at: 0, kind: 'note', result: 'saved:note' }))
+    const props = { ...site.props, maxRows: 2, bodyColumns: surface === 'terminal' ? 50 : 110 }
+    const ui = await $.ui.mount({ ...site, surface, props })
+    await ui.press({ key: 'settings' })
+    for (const maxRows of [2, 3, 4, 5]) {
+      await ui.redraw({ ...props, maxRows })
+      expect(await ui.find({ key: 'manual' })).toBeDefined()
+      expect(!!await ui.find({ key: 'threshold-600000' })).toBe(maxRows >= 3)
+      expect(!!await ui.find({ key: 'pause' })).toBe(maxRows >= 4)
+      expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 4)
+      expect((await shown(ui)).includes('saved:note')).toBe(maxRows >= 5)
+    }
+    await ui.unmount()
+  })
+}
+
+test('Son işlemler otuz saniye önbellekte kalır, yeni kayıt hemen görünür', async ($, on) => {
+  const d = engine(on, $)
+  d.measure(300000)
+  await start($)
+  d.disk.set(logPath, JSON.stringify({ at: 0, kind: 'manual', result: 'first' }))
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  expect(await shown(ui)).toContain('manual first')
+  d.disk.set(logPath, JSON.stringify({ at: 1, kind: 'manual', result: 'second' }))
+  await d.clock.advance(29_999)
+  await ui.redraw()
+  expect(await shown(ui)).toContain('manual first')
+  expect(d.logReads).toBe(1)
+  await d.clock.advance(1)
+  await ui.redraw()
+  expect(await shown(ui)).toContain('manual second')
+  expect(d.logReads).toBe(2)
+  await ui.press({ key: 'note' })
+  await completeCard($, d)
+  expect(await shown(ui)).toContain('saved:note')
+  await ui.unmount()
+})
+
+test('İlk araç çağrısı session.start olmadan başlatır, çizim ve komut kaydı yinelemez', auto, async ($, on) => {
+  const d = engine(on, $)
+  bash(on)
+  d.measure(300000)
+  expect((await tool($)).deny).toBeUndefined()
+  expect(d.commands).toHaveLength(4)
+  const ui = await $.ui.mount(panel)
+  expect((await ui.find({ key: 'settings' }))?.text).toBe('Ayarlar')
+  expect((await command($, 'stopover')).text).toContain('Otomatik')
+  expect(d.commands).toHaveLength(4)
+  await ui.unmount()
+})
+
+test('Bash bildirimi kabuğu çizimden sonra bir kez düşürür', auto, async ($, on) => {
+  const d = engine(on, $)
+  bash(on)
+  await start($)
+  d.measure(260000)
+  for (const key of ['a', 'b']) {
+    await $.tool.call({ tool: 'Bash', command: 'pwd', run_in_background: true, tool_use_id: key })
+  }
+  d.measure(400000)
+  const props = { text: 'done', origin: { kind: 'task-notification' } as const, isExpanded: false,
+    task: { id: 'shell1', status: 'completed' } }
+  const ui = await $.ui.mount({ ...site, component: 'UserMessage', props })
+  await d.clock.settle()
+  await ui.redraw()
+  await d.clock.settle()
+  expect((await tool($)).deny).toBeUndefined()
+  await ui.redraw({ ...props, task: { ...props.task, id: 'shell2' } })
+  await d.clock.settle()
+  expect((await tool($)).deny).toContain('400000')
+  await ui.unmount()
+})
+
+// The test kit has no reload event. Swap the registered hooks over one host state.
+test('Eşik kaydında yeniden kayıt kabuğu, paneli ve Türkçe bildirimi korur', async () => {
+  const values = new Map<string, { value: unknown; version: number }>()
+  const get = ({ key, id }: StateAddress) => values.get(key + id) ?? { value: undefined, version: 0 }
+  const toasts: string[] = []
+  const commands: string[] = []
+  type Button = { key: string; variant: string; label: string; onPress: () => Promise<void> }
+  const buttons = new Map<string, Button>()
+  const timers: { ms: number; run: () => Promise<void> }[] = []
+  let unloaded = false
+  let compactAt = 250000
+  const host = {
+    state: {
+      get: (ref: StateAddress) => {
+        if (unloaded) throw Error('unloaded')
+        return get(ref)
+      },
+      set(ref: StateAddress, value: unknown, options: { ifVersion: number; lasts?: string }) {
+        if (ref.key === 'live') expect(options.lasts).toBeUndefined()
+        const current = get(ref).version
+        if (options.ifVersion !== current) return { isSet: false, version: current }
+        values.set(ref.key + ref.id, { value, version: current + 1 })
+        return { isSet: true, version: current + 1 }
+      },
+    },
+    session: { id: () => id, usage: () => ({
+      context: { tokens: 400000, window: 1000000 }, promptCache: { ttl: '1h', isWarm: true, expiresAt: 60 * MINUTE },
+    }) },
+    agent: { list: () => [] },
+    clock: { now: () => 0, after: (ms: number, run: () => Promise<void>) => {
+      timers.push({ ms, run })
+      return { cancel() {} }
+    } },
+    env: { get: () => '/home/test' },
+    fs: { read: () => '{"language":"tr"}', exists: () => false },
+    command: { register: ({ name }: { name: string }) => commands.push(name) },
+    config: {
+      list: () => [{ key: 'stopover.compactAt', provider: { plugin: 'stopover' } }],
+      set: ({ value }: { value: number }) => { compactAt = value; unloaded = true; return { value } },
+    },
+    ui: {
+      resolve: () => ({ Box: 'Box', Text: 'Text', Button: (props: Button) => {
+        buttons.set(props.key, props)
+        return null
+      } }),
+      toast: (text: string) => toasts.push(text),
+      log: (text: string) => { throw Error(text) },
+    },
+  } as unknown as EngineInterface
+  function activate() {
+    unloaded = false
+    type Handler = ($: EngineInterface, event: unknown, next: () => object) => Promise<{ deny?: string }>
+    const hooks = new Map<string, Handler>()
+    const collect = (name: string, match: Handler | { component?: string }, handler?: Handler) => {
+      if (typeof match === 'function') hooks.set(name, match)
+      else if (match.component === 'AbovePrompt') hooks.set(name, handler!)
+      return { catch() {} }
+    }
+    registerStopover(collect as unknown as On, { mode: 'auto', compactAt })
+    return (name: string, event: unknown) => hooks.get(name)!(host, event, () => ({}))
+  }
+  const first = activate()
+  await first('session.start', {})
+  await first('turn.complete', { reason: 'answer', turnId: 't1' })
+  await first('classic.Stop', { session_id: id, background_tasks: [{ type: 'shell', id: 'b1' }] })
+  await first('ui.render', panel)
+  await buttons.get('settings')!.onPress()
+  await first('ui.render', panel)
+  await buttons.get('threshold-150000')!.onPress()
+  expect(toasts).toEqual([])
+  expect(timers.map(t => t.ms)).toContain(50 * MINUTE)
+  buttons.clear()
+  timers.length = 0
+  const second = activate()
+  await second('ui.render', panel)
+  expect(timers.map(t => t.ms)).toContain(50 * MINUTE)
+  for (const timer of timers) if (timer.ms === 0) await timer.run()
+  expect(buttons.get('settings')?.label).toBe('Ayarlar')
+  expect(buttons.get('threshold-150000')?.variant).toBe('primary')
+  expect((await second('tool.call', {})).deny).toBeUndefined()
+  await second('classic.Stop', { session_id: id, background_tasks: [] })
+  expect((await second('tool.call', {})).deny).toContain('400000')
+  await second('ui.render', panel)
+  expect(commands).toHaveLength(8)
+  expect(toasts).toEqual(['Eşik 150K, tüm oturumlarda'])
+})
+
+test('Panel listelenen anahtarla eşiği kaydeder ve planı yeniler', { options: { meter: 'always', mode: 'auto' } }, async ($, on) => {
+  const d = engine(on, $)
+  const writes = config(on)
+  await start($)
+  d.measure(300000)
+  await finish($)
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'threshold-400000' })
+  expect(writes).toEqual([{ key: 'stopover@test.compactAt', value: 400000 }])
+  expect(d.toasts).toContain('Eşik 400K, tüm oturumlarda')
+  expect((await command($, 'stopover')).text).toContain('eşik 400K')
+  expect((await ui.find({ key: 'threshold-400000' }))?.props.variant).toBe('primary')
+  expect((await shown(ui)).includes('özet ~')).toBe(false)
+  await ui.unmount()
+  await d.clock.advance(50 * MINUTE)
+  expect(d.prompts).toEqual([])
+})
+
+test('Panel pencereyi aşan eşiği ve reddedilen ayarı uygulamaz', async ($, on) => {
+  const d = engine(on, $)
+  const writes = config(on, 'Kilitli')
+  d.breakdown = summary
+  await start($)
+  d.measure(300000)
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  expect((await ui.find({ key: 'threshold-400000' }))?.props.dimColor).toBe(true)
+  await ui.press({ key: 'threshold-400000' })
+  expect(writes).toEqual([])
+  expect(d.toasts).toContain('Bu pencerede en fazla 240K')
+  await ui.press({ key: 'threshold-150000' })
+  expect(writes).toHaveLength(1)
+  expect(d.toasts).toContain('Kilitli')
+  expect((await command($, 'stopover')).text).toContain('eşik 240K')
+  await ui.unmount()
+})
+
+test('Reddedilen mod kaydı oturum seçimini geri getirir ve başarı bildirimi bırakmaz', async ($, on) => {
+  const d = engine(on, $)
+  config(on, 'Kilitli')
+  const changes = sessionChanges(on)
+  d.measure(300000)
+  expect((await command($, 'stopover', 'auto')).text).toBe('Otomatik')
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  expect((await ui.find({ key: 'auto' }))?.props.variant).toBe('primary')
+  await ui.press({ key: 'manual' })
+  expect(changes.slice(-2).map(s => s.mode)).toEqual([null, 'auto'])
+  await start($)
+  expect((await ui.find({ key: 'auto' }))?.props.variant).toBe('primary')
+  expect(d.toasts).toEqual(['Kilitli'])
+  await ui.unmount()
+})
+
+test('Yeni eşik bağlamı aşsa da panel kayıt sonrasında açık kalır', async ($, on) => {
+  const d = engine(on, $)
+  config(on)
+  d.measure(300000)
+  await start($)
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'threshold-400000' })
+  expect((await ui.find({ key: 'threshold-400000' }))?.props.variant).toBe('primary')
+  await start($)
+  await ui.redraw()
+  expect(d.toasts).toEqual(['Eşik 400K, tüm oturumlarda'])
+  await ui.press({ key: 'settings' })
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('İki yüzeyden aynı anda duraklatma güncel değeri çevirir', auto, async ($, on) => {
+  const d = engine(on, $)
+  d.measure(300000)
+  const changes = sessionChanges(on)
+  await start($)
+  const one = await $.ui.mount(panel)
+  await one.press({ key: 'settings' })
+  const two = await $.ui.mount({ ...panel, surface: 'mobile' })
+  await Promise.all([one.press({ key: 'pause' }), two.press({ key: 'pause' })])
+  expect(changes.at(-1)?.paused).toBe(false)
+  expect(d.toasts).toContain('Otomatik özetleme bu oturumda duraklatıldı.')
+  expect(d.toasts).toContain('Duraklatma kaldırıldı.')
+  await one.unmount()
+  await two.unmount()
+})
+
+test('Genel mod değişikliği oturum modunu kaldırır, duraklatmayı korur', async ($, on) => {
+  const d = engine(on, $)
+  const writes = config(on)
+  const changes = sessionChanges(on)
+  await start($)
+  d.measure(300000)
+  await command($, 'stopover', 'manual')
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'pause' })
+  await ui.press({ key: 'auto' })
+  expect(writes).toEqual([{ key: 'stopover@test.mode', value: 'auto' }])
+  expect(changes.at(-1)?.mode).toBe(null)
+  expect(changes.at(-1)?.paused).toBe(true)
+  expect(d.toasts).toContain('Otomatik mod, tüm oturumlarda')
+  expect((await command($, 'stopover')).text).toContain('Otomatik · duraklatıldı')
+  await ui.unmount()
+})
+
+test('Duraklatma planı ve kapıyı durdurur, Sürdür ikisini geri açar', auto, async ($, on) => {
+  const d = engine(on, $)
+  bash(on)
+  await start($)
+  d.measure(350000)
+  await finish($)
+  const ui = await $.ui.mount(panel)
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'pause' })
+  expect((await ui.find({ key: 'pause' }))?.text).toBe('Sürdür')
+  expect(await shown(ui)).toContain('duraklatıldı')
+  expect((await tool($)).deny).toBeUndefined()
+  await finish($)
+  await ui.unmount()
+  await d.clock.advance(50 * MINUTE)
+  expect(d.prompts).toEqual([])
+  await start($)
+  d.measure(350000)
+  const resumed = await $.ui.mount(panel)
+  expect(await shown(resumed)).toContain('duraklatıldı')
+  expect((await resumed.find({ key: 'pause' }))?.text).toBe('Sürdür')
+  await resumed.press({ key: 'pause' })
+  expect(await shown(resumed)).toContain('özet ~50 dk sonra')
+  expect((await tool($)).deny).toContain('350000')
+  await resumed.unmount()
+})
+
+for (const from of ['panel', 'command']) {
+  test('Not yaz yalnızca kartı doğrular / ' + from, { ...withRelay, ...auto }, async ($, on) => {
+    const d = engine(on, $)
+    const changes = sessionChanges(on)
+    await start($)
+    d.measure(300000)
+    const ui = await $.ui.mount(panel)
+    await ui.press({ key: 'settings' })
+    if (from === 'panel') await ui.press({ key: 'note' })
+    else await command($, 'stopover-note')
+    await completeCard($, d)
+    expect(d.prompts).toEqual(['Stopover: oturum notunu güncelliyorum.'])
+    expect(d.contexts[0]?.[0]).toContain('STOPOVER-CARD-READY')
+    expect(/handoff|closing|compact/i.test(d.contexts[0]?.[0] ?? '')).toBe(false)
+    expect(changes.at(-1)?.cardKey).toBe('abcd1234')
+    expect(changes.at(-1)?.automatic).toBe(0)
+    expect(changes.at(-1)?.gateDisabled).toBe(false)
+    expect(d.range).toEqual([])
+    expect(d.compacts).toEqual([])
+    expect(d.clears).toEqual([])
+    expect(d.records().map(r => [r.kind, r.result])).toEqual([['note', 'saved:note']])
+    expect(d.toasts).toContain('Not kaydedildi')
+    expect(await shown(ui)).toContain('note saved:note')
+    await ui.unmount()
+  })
+}
+
+test('Kabuk varken not yazılır, doğrulamadan sonra meşgul oturum ve taslak kaydı engellemez', async ($, on) => {
+  const d = engine(on, $)
+  const changes = sessionChanges(on)
+  on('classic.Stop', () => ({}))
+  await start($)
+  d.measure(300000)
+  const shell = { id: 'b1', type: 'shell', status: 'running', description: 'test' }
+  await $.classic.Stop({ session_id: id, stop_hook_active: false, background_tasks: [shell] })
+  await command($, 'stopover-note')
+  await d.clock.settle()
+  expect(d.prompts).toHaveLength(1)
+  d.status = 'busy'
+  d.draft = 'devam'
+  await completeCard($, d)
+  expect(changes.at(-1)?.cardKey).toBe('abcd1234')
+  expect(d.records().map(r => r.result)).toEqual(['saved:note'])
+  expect((await command($, 'stopover-compact')).text).toContain('Arka planda komut')
+  expect(d.compacts).toEqual([])
+  expect(d.clears).toEqual([])
+})
+
+for (const success of [true, false]) {
+  test('Not bitince otomatik plan yeniden kurulur / ' + success, auto, async ($, on) => {
+    const d = engine(on, $)
+    const changes = sessionChanges(on)
+    d.measure(300000)
+    await start($)
+    await finish($)
+    await d.clock.advance(MINUTE)
+    await command($, 'stopover-note')
+    if (success) await completeCard($, d)
+    else {
+      await d.clock.settle()
+      await $.turn.start({ text: d.prompts.at(-1)!, turnId: 't1' })
+      await finish($, 'Yazılamadı')
+      await d.clock.settle()
+    }
+    expect(d.records().map(r => r.result)).toEqual([success ? 'saved:note' : 'failed:card'])
+    expect(changes.at(-1)?.automatic).toBe(0)
+    expect(changes.at(-1)?.gateDisabled).toBe(false)
+    expect((await command($, 'stopover')).text).toContain('özet ~49 dk sonra')
+    await d.clock.advance(49 * MINUTE)
+    expect(d.prompts).toHaveLength(2)
+    expect(d.prompts[1]).toContain('özetliyorum')
+  })
+}
+
+test('Not işi kapının önceki reddini korur ve değişmeyen kartı kabul etmez', auto, async ($, on) => {
+  const d = engine(on, $)
+  bash(on)
+  d.measure(350000)
+  await start($)
+  expect((await tool($)).deny).toBeDefined()
+  await command($, 'stopover-note')
+  await completeCard($, d)
+  expect((await tool($)).deny).toBeUndefined()
+  await command($, 'stopover-note')
+  await d.clock.settle()
+  await $.turn.start({ text: d.prompts.at(-1)!, turnId: 't1' })
+  await finish($, verified())
+  await d.clock.settle()
+  expect(d.records().map(r => r.result)).toEqual(['saved:note', 'failed:card'])
+  expect(d.compacts).toEqual([])
+  expect(d.clears).toEqual([])
+})
+
+test('Açık şerit yeni planı gösterir ve duraklatılınca elle özetler', { options: { mode: 'auto', language: 'en' } }, async ($, on) => {
+  const d = engine(on, $)
+  d.measure(300000)
+  await start($)
+  const ui = await $.ui.mount(panel)
+  await finish($)
+  expect(await shown(ui)).toContain('compacting in ~50 min')
+  await ui.press({ key: 'settings' })
+  await ui.press({ key: 'pause' })
+  expect(await shown(ui)).toContain('paused')
+  await ui.press({ key: 'compact' })
+  await completeCard($, d)
+  expect(d.compacts).toHaveLength(1)
   await ui.unmount()
 })
 
@@ -610,11 +1086,11 @@ test('Always eşik üstünde düğmeleri, vazgeçince sade satırı gösterir', 
   d.measure(270000)
   const ui = await $.ui.mount(site)
   expect(await shown(ui)).toBe('Context 270K / threshold 250K · cache 60 min')
-  expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)
-  for (const key of ['compact', 'handoff', 'dismiss']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(4)
+  for (const key of ['compact', 'handoff', 'dismiss', 'settings']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
   await ui.press({ key: 'dismiss' })
   expect(await shown(ui)).toBe('Stopover · Context 270K / threshold 250K · cache 60 min · Manual')
-  expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
   await ui.unmount()
 })
 
@@ -625,8 +1101,8 @@ for (const surface of ['desktop', 'terminal', 'vscode'] as const) {
     d.measure(270000)
     await finish($)
     const ui = await $.ui.mount({ ...site, surface })
-    expect(await shown(ui)).toBe('Bağlam 270K / eşik 250K · önbellek 60 dk')
-    expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)
+    expect(await shown(ui)).toBe('Bağlam 270K / eşik 250K · önbellek 60 dk · özet ~50 dk sonra')
+    expect(await ui.findAll({ type: 'Button' })).toHaveLength(4)
     await ui.press({ key: 'dismiss' })
     expect(await shown(ui)).toBe('')
     await d.clock.advance(51 * MINUTE)
@@ -635,7 +1111,7 @@ for (const surface of ['desktop', 'terminal', 'vscode'] as const) {
     await d.clock.advance(9 * MINUTE)
     expect(await shown(ui)).toContain('~20 kat')
     expect(await ui.find({ key: 'compact' })).toBeUndefined()
-    expect(await ui.findAll({ type: 'Button' })).toHaveLength(2)
+    expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)
     await ui.press({ key: 'dismiss' })
     expect(await shown(ui)).toBe('')
     await ui.unmount()
@@ -751,11 +1227,15 @@ test('Meşgul oturum ve arka plan komutu bitince ertelenen iş başlar', auto, a
   d.status = 'busy'
   await d.clock.advance(50 * MINUTE)
   expect(d.prompts).toEqual([])
+  const ui = await $.ui.mount(site)
+  expect(await shown(ui)).toContain('bekliyor: tur bitince')
   d.status = 'idle'
   const shell = { id: 'b1', type: 'shell', status: 'running', description: 'test' }
   await $.classic.Stop({ session_id: id, stop_hook_active: false, background_tasks: [shell] })
   await d.clock.advance(10000)
   expect(d.prompts).toEqual([])
+  expect(await shown(ui)).toContain('bekliyor: 1 kabuk')
+  await ui.unmount()
   await $.classic.Stop({ session_id: id, stop_hook_active: false, background_tasks: [] })
   await d.clock.advance(10000)
   expect(d.prompts).toHaveLength(1)
@@ -767,14 +1247,21 @@ test('Planlı otomatik iş arka plan ajanı bitince başlar', auto, async ($, on
   await start($)
   await finish($)
   d.agents = [{ ...backgroundAgent, taskStatus: 'pending' }]
-  await d.clock.advance(50 * MINUTE)
+  await d.clock.advance(38 * MINUTE)
+  const ui = await $.ui.mount(site)
+  expect(await shown(ui)).toContain('özet ~12 dk sonra')
+  await d.clock.advance(12 * MINUTE)
   expect(d.prompts).toEqual([])
+  expect(await shown(ui)).toContain('bekliyor: 1 ajan')
   d.agents = [backgroundAgent]
   await d.clock.advance(10000)
   expect(d.prompts).toEqual([])
+  expect(await shown(ui)).toContain('bekliyor: 1 ajan')
   d.agents = [{ ...backgroundAgent, taskStatus: 'completed' }]
   await d.clock.advance(10000)
   expect(d.prompts).toHaveLength(1)
+  expect(await shown(ui)).toBe('')
+  await ui.unmount()
   await completeCard($, d)
   expect(d.compacts).toHaveLength(1)
 })

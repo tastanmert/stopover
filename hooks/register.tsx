@@ -1,13 +1,13 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import { atom, memberOf, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionCompacted, SessionCompactResult } from 'claude-code'
-import type { StopoverSession } from '../types'
+import type { StopoverLive, StopoverSession } from '../types'
 import { CARD_READY, HANDOFF_READY, cardHeading, cardPrompt, verifyCard, checked, desktopFallback,
-  detectLanguage, gateAt, initial, instructions, meter, MINUTE, mismatch, ownedCardKey, planAt, settings,
+  detectLanguage, gateAt, initial, instructions, maxThreshold, meter, MINUTE, mismatch, ownedCardKey, planAt, settings,
   recheckCard, shellOverrideAt, snapshotMarkdown, threshold, tokens, warm } from './logic'
 import { messages } from './i18n'
 import { createStopover } from './runtime'
-import type { Attempt, Capture, Card, CompactRequest, Job, Stopover } from './runtime'
+import type { Attempt, Capture, Card, CompactRequest, Job, Stopover, Waiting } from './runtime'
 
 function debug($: EngineInterface, operation: string, error: unknown) {
   $.ui.log('Stopover / ' + operation + ': ' + String(error), { to: 'debug' })
@@ -15,6 +15,9 @@ function debug($: EngineInterface, operation: string, error: unknown) {
 
 const sessionRef = { plugin: 'stopover', key: 'session' } as const
 const sessions = atom(sessionRef, initial, { shape: 'stopover-v1' })
+// Host session lifetime only. A transcript must never revive a dead shell.
+const emptyLive: StopoverLive = { shells: [], counted: [], panel: false, notice: null }
+const liveSessions = atom({ plugin: 'stopover', key: 'live' } as const, emptyLive)
 const tick = atom({ plugin: 'stopover', key: 'tick' } as const, 0)
 
 async function getState($: EngineInterface, id: string) {
@@ -23,6 +26,18 @@ async function getState($: EngineInterface, id: string) {
 
 function change($: EngineInterface, id: string, fn: (old: StopoverSession) => StopoverSession) {
   return update($, memberOf(sessions, { requestId: id }), old => fn(checked(old)), { lasts: 'transcript' })
+}
+
+function getLive($: EngineInterface, id: string) {
+  return read($, memberOf(liveSessions, { requestId: id }))
+}
+
+function changeLive($: EngineInterface, id: string, fn: (old: StopoverLive) => StopoverLive) {
+  return update($, memberOf(liveSessions, { requestId: id }), fn)
+}
+
+async function shellCount($: EngineInterface, id: string) {
+  return (await getLive($, id)).shells.length
 }
 
 async function home($: EngineInterface, relative: string) {
@@ -68,7 +83,7 @@ async function saveSnapshot($: EngineInterface, { path, text }: Capture) {
   if (!result.isSet || await $.fs.read(path) !== text) throw Error('Snapshot verification')
 }
 
-async function audit($: EngineInterface, a: Attempt, result: string, r?: SessionCompacted) {
+async function audit($: EngineInterface, app: Stopover, a: Attempt, result: string, r?: SessionCompacted) {
   try {
     const path = await storage($, 'log.jsonl')
     const line = JSON.stringify({
@@ -81,22 +96,34 @@ async function audit($: EngineInterface, a: Attempt, result: string, r?: Session
       if (version === undefined) throw Error('Missing log version')
       const previous = exists ? (await $.fs.read(path)).split('\n').filter(Boolean).slice(-1999) : []
       const written = await $.fs.write(path, [...previous, line].join('\n') + '\n', { ifVersion: version })
-      if (written.isSet) return
+      if (written.isSet) {
+        app.recent = undefined
+        return
+      }
     }
     throw Error('Log version conflict')
   } catch (error) { debug($, 'Günlük', error) }
 }
 
-async function history($: EngineInterface) {
+async function history($: EngineInterface, brief = false) {
   try {
     const path = await storage($, 'log.jsonl')
     if (!await $.fs.exists(path)) return []
-    return (await $.fs.read(path)).split('\n').filter(Boolean).slice(-5).map(line => {
+    return (await $.fs.read(path)).split('\n').filter(Boolean).slice(brief ? -3 : -5).map(line => {
       const row = JSON.parse(line)
       const count = (n: unknown) => typeof n === 'number' ? tokens(n) : '?'
-      return [row.at, row.kind, String(row.result).replace(/[\r\n]/g, ' ').slice(0, 100), count(row.tokensBefore), '->', count(row.tokensAfter)].join(' ')
+      const time = brief ? new Date(row.at).toTimeString().slice(0, 5) : row.at
+      const result = String(row.result).replace(/[\r\n]/g, ' ').slice(0, 100)
+      return [time, row.kind, result, count(row.tokensBefore), brief ? '→' : '->', count(row.tokensAfter)].join(' ')
     })
   } catch (error) { debug($, 'Günlük', error); return [] }
+}
+
+function recentHistory($: EngineInterface, app: Stopover, now: number) {
+  if (!app.recent || now >= app.recent.expiresAt) {
+    app.recent = { expiresAt: now + 30_000, rows: history($, true).then(rows => rows.reverse().join(' · ')) }
+  }
+  return app.recent.rows
 }
 
 async function readLimits($: EngineInterface) {
@@ -129,13 +156,13 @@ async function measure($: EngineInterface, app: Stopover, id: string) {
   return { u, now, engine, nearCompact }
 }
 
-async function hasActiveAgents($: EngineInterface) {
+async function activeAgents($: EngineInterface) {
   try {
-    return (await $.agent.list()).some(agent =>
-      agent.kind === 'local_agent' && (agent.taskStatus === 'running' || agent.taskStatus === 'pending'))
+    return (await $.agent.list()).filter(agent =>
+      agent.kind === 'local_agent' && (agent.taskStatus === 'running' || agent.taskStatus === 'pending')).length
   } catch (error) {
     debug($, 'agent.list', error)
-    return false
+    return 0
   }
 }
 
@@ -182,7 +209,8 @@ async function stop($: EngineInterface, app: Stopover, job: Job, result: string,
   const a = app.card?.attempt ?? app.queued?.card.attempt ?? job
   await cancel($, app)
   $.ui.toast(message)
-  await audit($, a, result)
+  await audit($, app, a, result)
+  if (job.kind === 'note' && await $.session.id() === job.id) await plan($, app, { preserveGate: true })
   await refresh($)
   return message
 }
@@ -212,21 +240,21 @@ async function refreshBand($: EngineInterface, app: Stopover) {
   } catch (error) { debug($, 'Şerit saati', error) }
 }
 
-function arm($: EngineInterface, app: Stopover, job: Job, at: number, now: number, plannedAt = at, busySince?: number) {
+function arm($: EngineInterface, app: Stopover, job: Job, at: number, now: number, plannedAt = at, busySince?: number, waiting?: Waiting) {
   if (job.generation !== app.generation) return
-  const scheduled = { ...job, at, plannedAt, busySince, timer: $.clock.after(Math.max(0, at - now), () => fire($, app, scheduled)) }
+  const scheduled = { ...job, at, plannedAt, busySince, waiting, timer: $.clock.after(Math.max(0, at - now), () => fire($, app, scheduled)) }
   app.job = scheduled
 }
 
-async function plan($: EngineInterface, app: Stopover, immediate = false) {
+async function plan($: EngineInterface, app: Stopover, { immediate = false, preserveGate = false } = {}) {
   if (busy(app)) return
   resetWork(app)
   const generation = app.generation
   const id = await $.session.id()
   const s = await getState($, id)
-  if ((s.mode ?? app.config.mode) !== 'auto' || s.automatic >= 2 || s.afterCompact || s.idleSince === null) return
+  if (s.paused || (s.mode ?? app.config.mode) !== 'auto' || s.automatic >= 2 || s.afterCompact || s.idleSince === null) return
   const { u, now, engine } = await measure($, app, id)
-  if (s.gateDisabled && u.context.tokens !== undefined && u.context.tokens < threshold(u, app.config, engine)) {
+  if (!preserveGate && s.gateDisabled && u.context.tokens !== undefined && u.context.tokens < threshold(u, app.config, engine)) {
     await change($, id, state => ({ ...state, gateDisabled: false }))
     return
   }
@@ -242,28 +270,29 @@ async function fire($: EngineInterface, app: Stopover, job: NonNullable<Stopover
     if (await $.session.id() !== job.id || job.generation !== app.generation) return
     const { u, now, engine, nearCompact } = await measure($, app, job.id)
     const elapsed = now - job.plannedAt
-    const agentBusy = !nearCompact && await hasActiveAgents($)
+    const agents = nearCompact ? 0 : await activeAgents($)
     const status = (await $.session.info()).state?.status
-    const shellBusy = !nearCompact && app.shells.get(job.id)?.size
-    const occupied = app.tools || shellBusy || agentBusy || (status !== undefined && status !== 'idle')
+    const shells = nearCompact ? 0 : await shellCount($, job.id)
+    const working = app.tools > 0 || (status !== undefined && status !== 'idle')
+    const occupied = working || shells || agents
     if (job.generation !== app.generation) return
     const timedOut = job.busySince !== undefined && now - job.busySince >= 10 * MINUTE
     if (timedOut || (elapsed > 2 * MINUTE && (!occupied || job.busySince === undefined))) {
       app.late = !timedOut
       app.dismissed = undefined
       await change($, job.id, s => ({ ...s, idleSince: null }))
-      await audit($, job, timedOut ? 'skipped:busy' : 'skipped:late')
+      await audit($, app, job, timedOut ? 'skipped:busy' : 'skipped:late')
       return
     }
     const s = await getState($, job.id)
-    if ((s.mode ?? app.config.mode) !== 'auto' || s.automatic >= 2 || s.idleSince === null || s.afterCompact) return
+    if (s.paused || (s.mode ?? app.config.mode) !== 'auto' || s.automatic >= 2 || s.idleSince === null || s.afterCompact) return
     if (u.context.tokens !== undefined && u.context.tokens < threshold(u, app.config, engine)) {
       if (s.gateDisabled) await change($, job.id, state => ({ ...state, gateDisabled: false }))
       return
     }
     if (occupied) {
       const since = job.busySince ?? now
-      return arm($, app, job, Math.min(now + 10000, since + 10 * MINUTE), now, job.plannedAt, since)
+      return arm($, app, job, Math.min(now + 10000, since + 10 * MINUTE), now, job.plannedAt, since, { agents, shells, working })
     }
     const at = planAt(u, now, app.config, s.idleSince, job.immediate, engine)
     if (at === null) return
@@ -276,7 +305,7 @@ async function fire($: EngineInterface, app: Stopover, job: NonNullable<Stopover
 async function blocked($: EngineInterface, app: Stopover, job: Job, command = false, desktop = false) {
   const t = messages[app.language]
   const auto = job.kind === 'auto' ? await measure($, app, job.id) : undefined
-  if (app.shells.get(job.id)?.size && !auto?.nearCompact) return t.background
+  if (job.kind !== 'note' && !auto?.nearCompact && await shellCount($, job.id)) return t.background
   if (app.tools) return t.busy
   if (!command) {
     const status = (await $.session.info()).state?.status
@@ -287,13 +316,14 @@ async function blocked($: EngineInterface, app: Stopover, job: Job, command = fa
   if (await $.session.id() !== job.id || app.generation !== job.generation) return t.cancelled
 }
 
-async function manual($: EngineInterface, app: Stopover, kind: 'manual' | 'handoff', focus?: string, button = false) {
+async function manual($: EngineInterface, app: Stopover, kind: Exclude<Job['kind'], 'auto'>, focus?: string, button = false) {
   const t = messages[app.language]
   if (busy(app)) return t.busy
   await cancel($, app)
   const generation = app.generation
   const id = await $.session.id()
-  const consent = button ? (kind === 'manual' ? t.compact : t.handoff) : (kind === 'manual' ? '/stopover-compact' : '/stopover-handoff')
+  const action = kind === 'manual' ? 'compact' : kind
+  const consent = button ? t[action] : '/stopover-' + action
   return launch($, app, { generation, id, kind, focus }, consent)
 }
 
@@ -308,7 +338,7 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     if (reason) return stop($, app, job, 'skipped:blocked', reason)
     const { u, engine } = await measure($, app, id)
     const attempt: Attempt = { id, kind, tokensBefore: u.context.tokens }
-    if (kind !== 'handoff') {
+    if (kind === 'manual' || kind === 'auto') {
       try {
         attempt.capture = await snapshot($, id)
         await saveSnapshot($, attempt.capture)
@@ -318,15 +348,16 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
       }
     }
     const path = await handoffFile($, app)
-    const closing = kind === 'handoff'
-    const instruction = cardPrompt(path, id, u.context.tokens, threshold(u, app.config, engine), closing, focus)
-    const card: Card = { ...job, requestedAt, attempt, path, before: '', windows: [], instruction, text: closing ? t.closing : t.card,
+    const instruction = cardPrompt(path, id, u.context.tokens, threshold(u, app.config, engine), kind, focus)
+    const text = kind === 'note' ? t.writing : kind === 'handoff' ? t.closing : t.card
+    const card: Card = { ...job, requestedAt, attempt, path, before: '', windows: [], instruction, text,
       inline: false, relay: false, injected: false }
     if (app.preparing !== job) return t.cancelled
     app.preparing = undefined
     app.card = card
     app.late = false
-    await change($, id, s => ({ ...s, idleSince: null, automatic: s.automatic + (kind === 'auto' ? 1 : 0) }))
+    // A note suspends the timer but keeps the original idle time for replanning.
+    if (kind !== 'note') await change($, id, s => ({ ...s, idleSince: null, automatic: s.automatic + (kind === 'auto' ? 1 : 0) }))
     return await submitCard($, app, card, consent)
   } catch (error) {
     debug($, 'launch', error)
@@ -393,7 +424,7 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
       card.inline = true
       card.turnId = undefined
       card.text += ' ' + card.instruction.replace(/[\r\n]+/g, ' ')
-      await audit($, attempt, 'card:inline')
+      await audit($, app, attempt, 'card:inline')
       await submitCard($, app, card)
       return
     }
@@ -406,11 +437,25 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
     const knownKey = state.cardKey ?? (key === id.slice(0, 8) ? key : undefined)
     const { block, error } = verifyCard(card.before, text, heading, knownKey, card.windows)
     if (error !== undefined) return void await stop($, app, card, error, t.cardFailed)
-    if (mismatch(block, attempt.tokensBefore)) await audit($, attempt, 'card:numbers-mismatch')
-    const reason = await blocked($, app, card)
-    if (reason) return void await stop($, app, card, 'skipped:blocked', reason)
+    if (mismatch(block, attempt.tokensBefore)) await audit($, app, attempt, 'card:numbers-mismatch')
+    if (kind === 'note') {
+      if (await $.session.id() !== id || app.card !== card || app.generation !== card.generation) {
+        return void await stop($, app, card, 'skipped:blocked', t.cancelled)
+      }
+    } else {
+      const reason = await blocked($, app, card)
+      if (reason) return void await stop($, app, card, 'skipped:blocked', reason)
+    }
     await change($, id, s => ({ ...s, cardKey: key }))
     if (app.card !== card) return
+    if (kind === 'note') {
+      app.card = undefined
+      await audit($, app, attempt, 'saved:note')
+      $.ui.toast(t.saved)
+      await plan($, app, { preserveGate: true })
+      await refresh($)
+      return
+    }
     if (kind === 'handoff') {
       await clear($, app, card, block, await $.clock.now(), 0)
       return
@@ -468,11 +513,11 @@ async function bindHandoff($: EngineInterface, app: Stopover, source: unknown, i
   if (app.card?.attempt === pending.attempt) resetWork(app)
   const age = await $.clock.now() - pending.requestedAt
   if (source !== 'clear' || id === pending.attempt.id || age < 0 || age > 2 * MINUTE) {
-    await audit($, pending.attempt, 'skipped:handoff-not-cleared')
+    await audit($, app, pending.attempt, 'skipped:handoff-not-cleared')
     return
   }
   await change($, id, s => ({ ...s, reminder: pending.reminder }))
-  await audit($, pending.attempt, 'cleared')
+  await audit($, app, pending.attempt, 'cleared')
 }
 
 async function intact($: EngineInterface, capture: Capture) {
@@ -486,7 +531,7 @@ async function finish($: EngineInterface, app: Stopover, req: CompactRequest, re
     await stop($, app, card, 'skipped:compact', messages[app.language].cancelled)
     return
   }
-  await audit($, card.attempt, req.direct ? 'compacted:direct' : 'compacted:summarizer', result)
+  await audit($, app, card.attempt, req.direct ? 'compacted:direct' : 'compacted:summarizer', result)
   if (await $.session.id() !== card.id) return
   app.dismissed = undefined
   await change($, card.id, s => ({ ...s, afterCompact: true, gateDisabled: false, idleSince: null }))
@@ -510,7 +555,7 @@ async function compact($: EngineInterface, app: Stopover, req: CompactRequest) {
         armed = true
       } catch (error) {
         debug($, 'direct', error)
-        await audit($, card.attempt, 'fallback:summarizer')
+        await audit($, app, card.attempt, 'fallback:summarizer')
       }
     }
     if (app.pendingCompact !== req) return
@@ -587,11 +632,28 @@ async function official($: EngineInterface, app: Stopover, result: SessionCompac
   } catch (error) { debug($, 'snapshot', error) }
   await change($, id, s => ({ ...s, afterCompact: true, gateDisabled: false, idleSince: null, reminder }))
   await refreshEngine($, app, id)
-  await audit($, { id, kind: 'official' }, 'compacted', result)
+  await audit($, app, { id, kind: 'official' }, 'compacted', result)
 }
 
-async function init($: EngineInterface, app: Stopover) {
-  await refreshEngine($, app, await $.session.id())
+async function showNotice($: EngineInterface, id: string) {
+  let message: string | null = null
+  await changeLive($, id, s => {
+    message = s.notice
+    return { ...s, notice: null }
+  })
+  if (message) $.ui.toast(message)
+}
+
+function ensureInit($: EngineInterface, app: Stopover, drawing = false) {
+  return app.ready ??= init($, app, drawing).catch(error => {
+    app.ready = undefined
+    debug($, 'init', error)
+  })
+}
+
+async function init($: EngineInterface, app: Stopover, drawing: boolean) {
+  const id = await $.session.id()
+  await refreshEngine($, app, id)
   if (app.config.language === 'auto') {
     try { app.language = detectLanguage(JSON.parse(await $.fs.read(await home($, '.claude/settings.json'))).language) }
     catch { app.language = 'en' }
@@ -602,11 +664,16 @@ async function init($: EngineInterface, app: Stopover) {
       await $.command.register({ name, description, ...(name === 'stopover-compact' ? { argumentHint: t.focus } : {}) })
     } catch (error) { debug($, name, error) }
   }
-  await plan($, app)
+  if ((await getLive($, id)).notice) {
+    if (drawing) $.clock.after(0, () => showNotice($, id))
+    else await showNotice($, id)
+  }
+  await plan($, app, { preserveGate: drawing })
 }
 
 async function reset($: EngineInterface, app: Stopover) {
   const armed = resetWork(app)
+  app.ready = undefined
   app.late = false
   app.dismissed = undefined
   app.gated = undefined
@@ -631,6 +698,59 @@ async function dismiss($: EngineInterface, app: Stopover, submitted = false) {
   await refresh($)
 }
 
+function nextStep(app: Stopover, state: StopoverSession, now: number) {
+  const t = messages[app.language]
+  if (state.paused) return t.paused
+  const job = app.job
+  if (job?.kind !== 'auto') return ''
+  if (!job.waiting) return t.scheduled(Math.ceil((job.at - now) / MINUTE))
+  const { agents, shells, working } = job.waiting
+  return t.waiting + [agents && t.agents(agents), shells && t.shells(shells), working && t.working].filter(Boolean).join(', ')
+}
+
+async function saveSetting($: EngineInterface, app: Stopover, id: string, value: number | 'auto' | 'manual') {
+  const t = messages[app.language]
+  const field = typeof value === 'number' ? 'compactAt' : 'mode'
+  const row = (await $.config.list()).find(r => r.provider.plugin === 'stopover' && r.key.endsWith('.' + field))
+  if (!row) return $.ui.toast(t.failed)
+  const notice = typeof value === 'number' ? t.thresholdSaved(tokens(value)) : t.modeSaved(t.modes[value])
+  let previous: StopoverSession['mode'] = null
+  if (field === 'mode') {
+    await change($, id, s => {
+      previous = s.mode
+      return { ...s, mode: null }
+    })
+  }
+  const rollback = async () => {
+    await changeLive($, id, s => ({ ...s, notice: null }))
+    if (previous !== null) await change($, id, s => ({ ...s, mode: s.mode ?? previous }))
+  }
+  let result
+  try {
+    await changeLive($, id, s => ({ ...s, notice }))
+    result = await $.config.set({ key: row.key, value })
+  } catch (error) {
+    await rollback()
+    throw error
+  }
+  if (result.deny !== undefined) {
+    await rollback()
+    return $.ui.toast(result.deny)
+  }
+  // A successful write can unload this activation before any further host call.
+  try {
+    if (field === 'mode' && (result.value === 'auto' || result.value === 'manual')) {
+      app.config.mode = result.value
+      app.gated = undefined
+    } else if (field === 'compactAt' && typeof result.value === 'number') {
+      app.config.compactAt = result.value
+    }
+    await showNotice($, id)
+    await plan($, app)
+    await refresh($)
+  } catch { /* The new activation also claims the notice and rebuilds the plan. */ }
+}
+
 export const register: Register = (on, options) => {
   const app = createStopover(settings(options))
 
@@ -638,7 +758,7 @@ export const register: Register = (on, options) => {
     await reset($, app)
     try {
       if ('source' in e) await bindHandoff($, app, e.source, await $.session.id())
-      await init($, app)
+      await ensureInit($, app)
     } catch (error) { debug($, 'start', error) }
     return next(e)
   })
@@ -647,12 +767,16 @@ export const register: Register = (on, options) => {
     try { await bindHandoff($, app, e.source, e.session_id) } catch (error) { debug($, 'handoff', error) }
     return next(e)
   })
-  on('session.end', async ($, e, next) => { await reset($, app); return next(e) })
+  on('session.end', async ($, e, next) => {
+    await reset($, app)
+    await changeLive($, e.sessionId, () => emptyLive)
+    return next(e)
+  })
   on('session.load', async ($, e, next) => {
     const loaded = await next(e)
     if (loaded.skip === undefined) {
       await reset($, app)
-      try { await init($, app) } catch (error) { debug($, 'load', error) }
+      await ensureInit($, app)
     }
     return loaded
   })
@@ -672,16 +796,16 @@ export const register: Register = (on, options) => {
   })
 
   // Stop lists all in-flight work, including shells that still leave the session idle.
-  on('classic.Stop', (_, e, next) => {
+  on('classic.Stop', async ($, e, next) => {
     if (e.background_tasks) {
       const shells = e.background_tasks.filter(task => task.type === 'shell').map(task => task.id)
-      if (shells.length) app.shells.set(e.session_id, new Set(shells))
-      else app.shells.delete(e.session_id)
+      await changeLive($, e.session_id, s => ({ ...s, shells: [...new Set(shells)] }))
     }
     return next(e)
   })
 
   on('tool.call', async ($, e, next) => {
+    await ensureInit($, app)
     const card = app.card
     if (card && card.id === await $.session.id() && app.card === card) {
       const pre = await $.fs.read(card.path).catch(() => undefined)
@@ -695,14 +819,14 @@ export const register: Register = (on, options) => {
     if (busy(app)) return next(e)
     const id = await $.session.id()
     const s = await getState($, id)
-    if (s.gateDisabled || ((s.mode ?? app.config.mode) === 'auto' && s.automatic < 2)) {
+    if (!s.paused && (s.gateDisabled || ((s.mode ?? app.config.mode) === 'auto' && s.automatic < 2))) {
       const { u, engine, nearCompact } = await measure($, app, id)
       const n = u.context.tokens
       if (s.gateDisabled && n !== undefined && n < threshold(u, app.config, engine)) {
         app.gated = undefined
         await change($, id, state => ({ ...state, gateDisabled: false }))
       } else if (!s.gateDisabled && n !== undefined && n >= gateAt(u, app.config, engine) &&
-          (nearCompact || (!await hasActiveAgents($) && !app.shells.get(id)?.size)) && !app.gated && !busy(app)) {
+          (nearCompact || !await activeAgents($) && !await shellCount($, id)) && !app.gated && !busy(app)) {
         app.gated = true
         await change($, id, state => ({ ...state, gateDisabled: true }))
         return { deny: 'Stopover: context is at ' + n + ' tokens. Do not start new tool calls. Finish this answer in a few sentences. Tell the user in one short sentence that Stopover will save the session note and compact.' }
@@ -719,28 +843,26 @@ export const register: Register = (on, options) => {
     const id = await $.session.id()
     const answer = await next(e)
     if (answer.deny === undefined && !answer.isError) {
-      const shells = app.shells.get(id) ?? new Set<string>()
       const task = answer.result as { backgroundTaskId?: string } | undefined
-      shells.add(task?.backgroundTaskId || 'call:' + e.tool_use_id)
-      app.shells.set(id, shells)
+      const key = task?.backgroundTaskId || 'call:' + e.tool_use_id
+      await changeLive($, id, s => ({ ...s, shells: [...new Set([...s.shells, key])] }))
     }
     return answer
   })
-  const counted = new Set<string>()
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     const task = e.props.task
     if (task && (!task.type || task.type === 'shell') && ['completed', 'failed', 'killed'].includes(task.status ?? '')) {
       const id = await $.session.id()
-      const shells = app.shells.get(id)
-      const event = id + ':' + (task.id || task.toolUseId || e.requestId)
-      if (shells && !counted.has(event)) {
-        // A notification may be drawn repeatedly or on several surfaces.
-        if (task.id && shells.delete(task.id)) counted.add(event)
-        else {
-          const call = task.toolUseId ? 'call:' + task.toolUseId : [...shells].find(key => key.startsWith('call:'))
-          if (call && shells.delete(call)) counted.add(event)
-        }
-        if (!shells.size) app.shells.delete(id)
+      const { shells, counted } = await getLive($, id)
+      const event = task.id || task.toolUseId || e.requestId
+      const key = task.id && shells.includes(task.id) ? task.id
+        : task.toolUseId ? 'call:' + task.toolUseId : shells.find(k => k.startsWith('call:'))
+      if (key && shells.includes(key) && !counted.includes(event)) {
+        // A draw cannot write state. Recheck repeated notifications across surfaces.
+        $.clock.after(0, async () => {
+          await changeLive($, id, s => s.counted.includes(event) || !s.shells.includes(key) ? s
+            : { ...s, shells: s.shells.filter(k => k !== key), counted: [...s.counted, event] })
+        })
       }
     }
     return next(e)
@@ -758,7 +880,7 @@ export const register: Register = (on, options) => {
     if (e.origin?.kind === 'plugin' && e.origin.name === 'stopover') {
       const card = app.card
       const t = messages[app.language]
-      if (!card && [t.card, t.closing].some(text => e.text === text ||
+      if (!card && [t.card, t.closing, t.writing].some(text => e.text === text ||
           (e.text.startsWith(text + ' ') && e.text.includes('STOPOVER-CARD:')))) return { drop: t.cancelled }
       if (card && !card.relay && !card.inline && card.text === e.text) {
         const result = await next({ ...e, context: [...(e.context ?? []), card.instruction] })
@@ -817,7 +939,7 @@ export const register: Register = (on, options) => {
         const id = await $.session.id()
         const idleSince = answered ? await $.clock.now() : null
         await change($, id, s => ({ ...s, idleSince, afterCompact: s.afterCompact && !answered && !e.usage }))
-        if (answered) await plan($, app, immediate)
+        if (answered) await plan($, app, { immediate })
       }
     } catch (error) { debug($, 'turn', error) }
     return next(e)
@@ -842,13 +964,15 @@ export const register: Register = (on, options) => {
     return result
   })
 
-  on('command.run', { command: ['stopover', 'stopover-compact', 'stopover-handoff'] }, async ($, e) => {
+  on('command.run', { command: ['stopover', 'stopover-compact', 'stopover-handoff', 'stopover-note'] }, async ($, e) => {
+    await ensureInit($, app)
     const t = messages[app.language]
     if (e.command === 'stopover-handoff') {
       if (!['composer', 'bridge', 'sdk'].includes(e.origin.kind)) return { text: t.cancelled }
       return { text: await manual($, app, 'handoff') }
     }
     if (e.command === 'stopover-compact') return { text: await manual($, app, 'manual', e.args.trim()) }
+    if (e.command === 'stopover-note') return { text: await manual($, app, 'note') }
     const arg = e.args.trim().toLowerCase()
     const id = await $.session.id()
     if (arg === 'manual' || arg === 'auto') {
@@ -862,8 +986,8 @@ export const register: Register = (on, options) => {
     const state = await getState($, id)
     const { u, now, engine } = await measure($, app, id)
     const m = meter(u, now, app.config, app.language, engine)
-    const text = [m.text, t.mode[state.mode ?? app.config.mode], t.file + ' ' + await shown($, await handoffFile($, app)),
-      t.history, ...await history($)].join(' · ').replace(/[\r\n]+/g, ' ')
+    const text = [m.text, t.mode[state.mode ?? app.config.mode], nextStep(app, state, now),
+      t.file + ' ' + await shown($, await handoffFile($, app)), t.history, ...await history($)].filter(Boolean).join(' · ').replace(/[\r\n]+/g, ' ')
     return { text, isTextDisplayOnly: true }
   }).catch(($, _e, next) => {
     debug($, '/stopover', next.error.message)
@@ -871,6 +995,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    await ensureInit($, app, true)
     await read($, tick)
     const id = await $.session.id()
     const state = await getState($, id)
@@ -892,29 +1017,68 @@ export const register: Register = (on, options) => {
       }
     }
     if (busy(app)) return next(e)
-    if (app.dismissed || (!m.row && !app.late)) {
-      if (app.config.meter !== 'always') return next(e)
-      const { Text } = $.ui.resolve(e)
-      return <Text wrap="truncate-end" dimColor>{'Stopover · ' + m.text + ' · ' + t.mode[state.mode ?? app.config.mode]}</Text>
-    }
+    const plain = !!app.dismissed || (!m.row && !app.late)
+    const { panel } = await getLive($, id)
+    if (plain && app.config.meter !== 'always' && (!panel || app.dismissed)) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
     const generation = app.generation
-    const choose = async (action: 'manual' | 'handoff' | 'dismiss') => {
+    const rows = panel ? e.props.maxRows - 1 : 0
+    const narrow = e.surface === 'mobile' || e.surface === 'vscode' || (e.surface === 'terminal' && e.props.bodyColumns < 64)
+    const settingRows = narrow ? 2 : 1
+    const effectiveMode = state.mode ?? app.config.mode
+    const limit = maxThreshold(u, engine)
+    const label = plain ? 'Stopover · ' + m.text + ' · ' + t.mode[effectiveMode] : app.late ? t.late : m.row
+    const status = [label, nextStep(app, state, now)].filter(Boolean).join(' · ')
+    const recent = rows >= settingRows + 2 ? await recentHistory($, app, now) : ''
+    const choose = async (action: 'compact' | 'handoff' | 'note' | 'dismiss' | 'settings' | 'pause' | 'auto' | 'manual' | number) => {
       if (await $.session.id() !== id || generation !== app.generation || busy(app)) return
-      if (action === 'dismiss') {
-        await cancel($, app)
-        await dismiss($, app)
-      } else if (!e.props.isWorking) await manual($, app, action, '', true)
+      try {
+        if (action === 'settings') {
+          await changeLive($, id, s => ({ ...s, panel: !s.panel }))
+        } else if (action === 'pause') {
+          const { paused } = await change($, id, s => ({ ...s, paused: !s.paused }))
+          await plan($, app)
+          await refresh($)
+          $.ui.toast(paused ? t.pauseOn : t.pauseOff)
+        } else if (typeof action === 'number' && action > limit) {
+          $.ui.toast(t.maxThreshold(tokens(limit)))
+        } else if (typeof action === 'number' || action === 'auto' || action === 'manual') {
+          await saveSetting($, app, id, action)
+        } else if (action === 'dismiss') {
+          await cancel($, app)
+          await dismiss($, app)
+        } else if (!e.props.isWorking) await manual($, app, action === 'compact' ? 'manual' : action, '', true)
+      } catch (error) {
+        debug($, 'band', error)
+        $.ui.toast(t.failed)
+      }
     }
-    return <Box flexDirection="row" flexWrap="nowrap" gap={1}>
-      <Box flexGrow={1} flexShrink={1} minWidth={0}>
-        <Text wrap="truncate-end">{app.late ? t.late : m.row}</Text>
+    const thresholds = rows >= settingRows ? [150000, 250000, 400000, 600000].map(n =>
+      <Button key={'threshold-' + n} label={tokens(n)} dimColor={n > limit}
+        variant={app.config.compactAt === n ? 'primary' : 'secondary'} onPress={() => choose(n)} />) : null
+    return <Box flexDirection="column">
+      <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+        <Box flexGrow={1} flexShrink={1} minWidth={0}>
+          <Text wrap="truncate-end" dimColor={plain}>{status}</Text>
+        </Box>
+        <Box flexDirection="row" flexWrap="nowrap" flexShrink={0} gap={1}>
+          {!plain && !e.props.isWorking && !m.cold && !app.late ? <Button key="compact" label={t.compact} variant="secondary" onPress={() => choose('compact')} /> : null}
+          {!plain && !e.props.isWorking ? <Button key="handoff" label={t.handoff} variant="secondary" onPress={() => choose('handoff')} /> : null}
+          {!plain ? <Button key="dismiss" label={t.dismiss} variant="secondary" onPress={() => choose('dismiss')} /> : null}
+          <Button key="settings" label={t.settings} variant="secondary" onPress={() => choose('settings')} />
+        </Box>
       </Box>
-      <Box flexDirection="row" flexWrap="nowrap" flexShrink={0} gap={1}>
-        {!e.props.isWorking && !m.cold && !app.late ? <Button key="compact" label={t.compact} variant="secondary" onPress={() => choose('manual')} /> : null}
-        {!e.props.isWorking ? <Button key="handoff" label={t.handoff} variant="secondary" onPress={() => choose('handoff')} /> : null}
-        <Button key="dismiss" label={t.dismiss} variant="secondary" onPress={() => choose('dismiss')} />
-      </Box>
+      {rows >= 1 ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+        {(['auto', 'manual'] as const).map(mode => <Button key={mode} label={t.modes[mode]}
+          variant={effectiveMode === mode ? 'primary' : 'secondary'} onPress={() => choose(mode)} />)}
+        {narrow ? null : thresholds}
+      </Box> : null}
+      {narrow && thresholds ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>{thresholds}</Box> : null}
+      {rows > settingRows ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+        <Button key="pause" label={state.paused ? t.resume : t.pause} variant="secondary" onPress={() => choose('pause')} />
+        {!e.props.isWorking ? <Button key="note" label={t.note} variant="secondary" onPress={() => choose('note')} /> : null}
+      </Box> : null}
+      {recent ? <Text wrap="truncate-end" dimColor>{recent}</Text> : null}
     </Box>
   }).catch(($, e, next) => { debug($, 'band', next.error.message); visibility($, app, e.surface, false); return next(e) })
 }

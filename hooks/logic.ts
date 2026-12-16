@@ -1,6 +1,7 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import type { PluginOptions, SessionState, SessionUsage } from 'claude-code'
 import type { StopoverSession } from '../types'
+import type { Job } from './runtime'
 import { messages } from './i18n'
 import type { Language } from './i18n'
 
@@ -31,17 +32,18 @@ export function detectLanguage(value: unknown): Language {
 }
 
 export const initial: StopoverSession = {
-  mode: null, cardKey: null, automatic: 0, gateDisabled: false, idleSince: null, afterCompact: false, reminder: null,
+  mode: null, paused: false, cardKey: null, automatic: 0, gateDisabled: false, idleSince: null, afterCompact: false, reminder: null,
 }
 
 export function checked(s: StopoverSession) {
   if (!s || ![null, 'manual', 'auto'].includes(s.mode) || typeof s.afterCompact !== 'boolean' ||
+      (s.paused !== undefined && typeof s.paused !== 'boolean') ||
       (s.gateDisabled !== undefined && typeof s.gateDisabled !== 'boolean') ||
       !Number.isSafeInteger(s.automatic) || s.automatic < 0 ||
       (s.idleSince !== null && !Number.isSafeInteger(s.idleSince)) ||
       (s.cardKey !== null && typeof s.cardKey !== 'string') ||
       (s.reminder !== null && typeof s.reminder !== 'string')) throw Error('Invalid session')
-  return s
+  return s.paused === undefined ? { ...s, paused: false } : s
 }
 
 export function tokens(n: number) {
@@ -61,10 +63,14 @@ export function warm(u: SessionUsage, now: number) {
 
 export type EngineLimits = { window: number; engineAt?: number }
 
-export function threshold(u: SessionUsage, s: Settings, engine?: EngineLimits) {
+export function maxThreshold(u: SessionUsage, engine?: EngineLimits) {
   const window = engine?.window ?? u.context.window
-  const limit = window > 0 ? Math.min(s.compactAt, Math.floor(window * 0.6)) : s.compactAt
+  const limit = window > 0 ? Math.floor(window * 0.6) : Infinity
   return engine?.engineAt === undefined ? limit : Math.min(limit, engine.engineAt - 60000)
+}
+
+export function threshold(u: SessionUsage, s: Settings, engine?: EngineLimits) {
+  return Math.min(s.compactAt, maxThreshold(u, engine))
 }
 
 export function shellOverrideAt(engine?: EngineLimits) {
@@ -116,9 +122,10 @@ Drop raw tool output, resolved debugging, and file contents that can be re-read 
 export const CARD_READY = 'STOPOVER-CARD-READY'
 export const HANDOFF_READY = 'STOPOVER-HANDOFF-READY'
 
-export function cardPrompt(path: string, id: string, n: number | undefined, limit: number, closing: boolean, focus?: string) {
-  return "Update this session's section in the handoff note at " + path + ". " +
-    "If the project's own instructions define a session card or closing protocol, follow it. " +
+export function cardPrompt(path: string, id: string, n: number | undefined, limit: number, kind: Job['kind'], focus?: string) {
+  return (kind === 'note'
+    ? "Update only this session's section in the note at " + path + ". Follow the project's session card format if it has one. "
+    : "Update this session's section in the handoff note at " + path + ". If the project's own instructions define a session card or closing protocol, follow it. ") +
     'Otherwise use a section headed `## <YYYY-MM-DD HH:MM> · <short label> · ' + id.slice(0, 8) +
     '` with: what was done, what is open, the next step, ruled-out approaches, the last working command. Replace only this session\'s section and leave every other part of the file unchanged. ' +
     "Update an existing section in place. Unless the project protocol says otherwise, put a new section immediately before the first `## ` heading in the file. If there is no `## ` heading, append it to the end of the file. " +
@@ -128,7 +135,7 @@ export function cardPrompt(path: string, id: string, n: number | undefined, limi
     (focus ? 'Keep in focus: ' + focus + '\n' : '') +
     'Read the section back from disk to verify. Do nothing else. ' +
     "Reply with one short sentence in the user's language, then the two lines: `STOPOVER-CARD: <exact heading line>` and `" +
-    (closing ? HANDOFF_READY : CARD_READY) + '`. Only send these lines after verification.'
+    (kind === 'handoff' ? HANDOFF_READY : CARD_READY) + '`. Only send these lines after verification.'
 }
 
 export function cardHeading(answer: string, marker = CARD_READY) {

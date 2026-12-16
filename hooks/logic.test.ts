@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
-import { cardHeading, desktopFallback, detectLanguage, verifyCard, ownedCardKey, gateAt, HANDOFF_READY, meter, MINUTE, mismatch,
+import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, ownedCardKey, gateAt, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
   parseSnapshot, planAt, recheckCard, settings, snapshotMarkdown, threshold } from './logic'
 
 const usage = (tokens: number, minutes = 60): SessionUsage => ({
@@ -9,6 +9,20 @@ const usage = (tokens: number, minutes = 60): SessionUsage => ({
 })
 
 const defaults = settings({})
+
+test('Eski oturumlar duraklatılmadan yüklenir', () => {
+  const legacy = { ...initial, mode: 'auto' as const, automatic: 1 }
+  delete legacy.paused
+  expect(checked(legacy)).toEqual({ ...legacy, paused: false })
+  expect(checked({ ...legacy, paused: true }).paused).toBe(true)
+})
+
+test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
+  const u = usage(0)
+  expect(maxThreshold(u)).toBe(600000)
+  expect(maxThreshold(u, { window: 400001, engineAt: 367000 })).toBe(240000)
+  expect(maxThreshold(u, { window: 1000000, engineAt: 367000 })).toBe(307000)
+})
 
 test('Ayar varsayılanları ve dil seçimi', () => {
   expect(defaults).toEqual({ mode: 'manual', meter: 'threshold', compactAt: 250000, language: 'auto', handoffFile: '' })

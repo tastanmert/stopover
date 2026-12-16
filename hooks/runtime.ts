@@ -6,11 +6,12 @@ import type { CardWindow, EngineLimits, Settings } from './logic'
 export type Job = {
   id: string
   generation: number
-  kind: 'auto' | 'manual' | 'handoff'
+  kind: 'auto' | 'manual' | 'handoff' | 'note'
   focus?: string
   immediate?: boolean
 }
 export type Capture = { path: string; transcript: string; text: string }
+export type Waiting = { agents: number; shells: number; working: boolean }
 export type Attempt = {
   id: string
   kind: Job['kind'] | 'official'
@@ -42,12 +43,13 @@ export type Stopover = {
   language: Language
   engine?: { id: string; expiresAt: number; limits: Promise<EngineLimits | undefined> }
   generation: number
-  shells: Map<string, Set<string>>
+  ready?: Promise<void>
+  recent?: { expiresAt: number; rows: Promise<string> }
   tools: number
   gated?: boolean
   handoff?: { attempt: Attempt; reminder: string; requestedAt: number }
   preparing?: Job
-  job?: Job & { at: number; plannedAt: number; busySince?: number; timer: Timer }
+  job?: Job & { at: number; plannedAt: number; busySince?: number; waiting?: Waiting; timer: Timer }
   card?: Card
   interrupted?: string
   pendingCompact?: CompactRequest
@@ -60,5 +62,5 @@ export type Stopover = {
 
 export function createStopover(config: Settings): Stopover {
   return { config, language: config.language === 'tr' ? 'tr' : 'en', generation: 0,
-    shells: new Map(), visible: new Set(), tools: 0, late: false }
+    visible: new Set(), tools: 0, late: false }
 }
