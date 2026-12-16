@@ -1,0 +1,166 @@
+# Stopover 0.2.0
+
+Stopover is a Claude Code plugin for long sessions. Before a conversation gets compacted or cleared, it has Claude write a short session note to a Markdown file. It checks that note on disk, and only after that does it compact or start a new session. The note can be any file you like, for example a note in your Obsidian vault.
+
+Without it, a long session ends in one of two ways. Claude Code's automatic compaction kicks in at a moment you didn't choose, or you run `/clear` and lose the thread. Stopover makes that moment predictable and leaves a record you can read later.
+
+## What you get
+
+- Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note keep separate sections, newest first, and Stopover leaves the other sections as they are.
+- In auto mode Stopover writes the note and compacts while the prompt cache is still warm, so the next message stays cheap. If the session keeps working past the threshold, it pauses new tool calls once and compacts before Claude Code's own auto-compaction would.
+- `/stopover-handoff` saves the note and clears the session. Your first message in the new session gets the saved section as hidden context, so Claude picks up where you left off.
+- Past the threshold, a row above the prompt shows context size, threshold and cache time. In chat Stopover shows one short line in your language (English or Turkish); the detailed instructions for Claude are sent as hidden context.
+- Stopover makes no network requests and no extra model calls to keep the cache warm. Snapshots and logs stay under `~/.claude/stopover/`.
+
+## Requirements
+
+- Claude Code with plugin hooks modules. Tested on 2.1.345, in the terminal and in the Claude desktop app, on macOS.
+- Stopover installs a small companion plugin, `stopover-relay`, as a dependency. Keep both enabled. If the relay is disabled, Claude Code does not load Stopover either.
+
+## Install
+
+In Claude Code:
+
+```text
+/plugin marketplace add tastanmert/stopover
+/plugin install stopover@stopover
+```
+
+Or from a shell:
+
+```bash
+claude plugin marketplace add tastanmert/stopover
+claude plugin install stopover@stopover
+```
+
+`stopover-relay` is installed with it. Restart Claude Code, then run `/stopover` to check that it is active.
+
+Stopover starts in manual mode: it shows the status row and responds to its commands, and does nothing on its own. To let it compact for you, run `/stopover auto` in a session or set `mode` to `auto` (see Settings).
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/stopover` | Shows context size, threshold, cache time, mode, note path and the last five log entries. |
+| `/stopover auto` or `/stopover manual` | Switches the mode for this session only. |
+| `/stopover-compact [focus]` | Writes the note, verifies it, then compacts. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
+| `/stopover-handoff` | Writes the note, verifies it, then clears the session. The saved section is attached to your first message in the new session. |
+
+The status row has Compact, Hand off and Dismiss buttons for the same actions.
+
+## Settings
+
+Set them in the plugin's options under `/plugin`, or in `~/.claude/settings.json`:
+
+```json
+{
+  "pluginConfigs": {
+    "stopover@stopover": {
+      "options": {
+        "mode": "auto",
+        "compactAt": 250000,
+        "handoffFile": "~/Documents/Notes/Claude sessions.md",
+        "language": "auto"
+      }
+    }
+  }
+}
+```
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `manual` | `auto` lets Stopover write the note and compact on its own. `manual` only shows the row and runs commands. |
+| `compactAt` | `250000` | Token count at which Stopover starts. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
+| `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
+| `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
+
+## Using it with Obsidian
+
+Point `handoffFile` at a note in your vault:
+
+```json
+"handoffFile": "~/Library/Mobile Documents/iCloud~md~obsidian/Documents/MyVault/Claude/Sessions.md"
+```
+
+- Frontmatter, the title, intro text, wikilinks and callouts are kept. Each session's section is a normal `##` heading, so it shows up in the outline and in search.
+- New sections go at the top, right before the first `##` heading. A session that already has a section updates it in place.
+- Several sessions can write to the same note at the same time. Each one only checks its own section and accepts sections that other sessions add or update.
+- iCloud vaults work. If iCloud has evicted the file (only a `.icloud` placeholder is on disk), Stopover stops with a short message instead of creating an empty note. Open the note once so iCloud downloads it.
+- If your project's `CLAUDE.md` or `AGENTS.md` defines its own session card format or closing routine, Claude follows that instead of the default layout.
+
+## How auto mode decides when to act
+
+Stopover reads the engine's real compaction window. On a model with a 1M context window, Claude Code may still compact at about 367K tokens, and Stopover sizes its thresholds from that figure.
+
+1. Once the context passes the threshold, Stopover waits for a quiet moment: at least two idle minutes, within the last ten minutes of the prompt cache. With the one-hour cache that is about 50 minutes after your last message. With the five-minute cache it is right after Claude finishes.
+2. If you keep working, a tool gate opens a bit later: at 140% of the threshold, 70% of the window, or 25,000 tokens before Claude Code's own auto-compaction, whichever comes first. The gate blocks one tool call and asks Claude to wrap up. Then Stopover writes the note and compacts. A background shell normally delays the gate, but not in those last 25,000 tokens.
+3. Stopover runs at most two automatic rounds before you send another message. If you start typing or press Dismiss, a scheduled run is cancelled.
+
+When Claude Code compacts on its own, Stopover leaves that summary alone. Afterwards it adds the snapshot path to your next message so Claude can recover details.
+
+## What happens on disk
+
+| Path | Contents |
+| --- | --- |
+| your `handoffFile` | The session note. |
+| `~/.claude/stopover/notes/` | Default notes, one per project. |
+| `~/.claude/stopover/snapshots/<session>/` | A Markdown snapshot of the recent conversation, taken before each compaction. Secrets in common formats are masked, but treat these files as private. |
+| `~/.claude/stopover/log.jsonl` | One line per attempt, the last 2,000 kept. |
+
+Results you may see in the log:
+
+| Result | Meaning |
+| --- | --- |
+| `compacted:direct` | Note verified. The relay handed the note and snapshot to the engine directly. |
+| `compacted:summarizer` | Note verified. Claude Code's summarizer compacted with Stopover's instructions. The desktop app takes this path. |
+| `cleared` | Handoff finished and the session was cleared. |
+| `compacted` (kind `official`) | Claude Code compacted on its own. Stopover did not change it. |
+| `failed:card…` | The note could not be verified. The conversation was left as it was. |
+| `skipped:…` | Stopover stood down, for example because you were typing or the session was busy. |
+
+## Troubleshooting
+
+- **The row never shows up.** It only appears past the threshold, or when the cache is cold and the context is above 150,000 tokens. Run `/stopover` to see the numbers.
+- **`/stopover` is unknown.** Check `claude plugin list`. `stopover@stopover` and `stopover-relay@stopover` should both be enabled. Restart Claude Code after installing or updating.
+- **`failed:card-others-changed`.** Something else changed a part of the note that does not belong to a session section during the note turn. Stopover kept your conversation. Run `/stopover-compact` again.
+- **I want Claude Code's normal behaviour back for a session.** Run `/stopover manual`.
+
+## Uninstall
+
+```bash
+claude plugin uninstall stopover@stopover
+claude plugin uninstall stopover-relay@stopover
+claude plugin marketplace remove stopover
+```
+
+Your notes stay where they are. Remove `~/.claude/stopover/` if you also want the snapshots and log gone.
+
+## Development
+
+```bash
+claude plugin validate .
+claude plugin test .
+claude plugin test relay
+node --test tests/
+```
+
+`docs/design.md` has the full design, including the threshold formulas and result codes.
+
+## Credits
+
+Parts of the cache handling are adapted from [cache-maxxing](https://github.com/5m0k3/cache-maxxing) by 5m0k3 (MIT).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+## 0.2.0
+
+- Thresholds follow the engine's compaction window, so Stopover acts before Claude Code's own auto-compaction.
+- Sessions sharing a note no longer cancel each other's compaction.
+- New session sections go at the top of the note.
+- `~` in note paths, Windows paths, notes with BOM or CRLF line endings, iCloud placeholders.
+
+## 0.1.0
+
+- Verified session notes, handoff after `/clear`, optional automatic compaction, local audit log.

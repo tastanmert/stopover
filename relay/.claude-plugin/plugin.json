@@ -1,0 +1,12 @@
+{
+  "name": "stopover-relay",
+  "version": "0.2.0",
+  "description": "Attaches hidden instructions to Stopover prompts and returns verified session notes during compaction.",
+  "author": {
+    "name": "tastanmert",
+    "url": "https://github.com/tastanmert"
+  },
+  "repository": "https://github.com/tastanmert/stopover",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}
