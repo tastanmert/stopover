@@ -53,7 +53,7 @@ Dismiss (Vazgeç) hides the banner until the next threshold crossing or until th
 
 - `/stopover` shows the context, threshold, cache, mode, note file, and last 5 audit entries. `/stopover auto` and `/stopover manual` change the mode for the current session. The persistent setting is `mode`. The command ignores leading and trailing whitespace and is case-insensitive. An unknown argument leaves the mode unchanged and shows one line of help.
 - `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) writes and verifies the card, then compacts the session.
-- `/stopover-handoff` writes the card following the project's closing protocol. After verification, it runs `/clear`.
+- `/stopover-handoff` writes the card following the project's closing protocol. After verification, it runs `/clear`. It runs only when a person typed it: in the terminal, over Remote Control, or in an Agent SDK host such as the desktop app. Task notifications, schedules, other sessions and plugins get `cancelled`.
 
 If the handoff was requested at most two minutes ago and the start event reports `source === 'clear'`, Stopover associates the card and its path with the new session ID. In this engine version, `classic.SessionStart` reports the source after `/clear`. The same check applies to `session.start` if it carries a source. The pending handoff survives the session reset and still requires the clear event even if the session ID changes. If the source is `resume` or any other value, or if the request expires, Stopover drops the handoff and logs `skipped:handoff-not-cleared`.
 

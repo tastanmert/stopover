@@ -834,7 +834,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: ['stopover', 'stopover-compact', 'stopover-handoff'] }, async ($, e) => {
     const t = messages[app.language]
     if (e.command === 'stopover-handoff') {
-      if (e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return { text: t.cancelled }
+      if (!['composer', 'bridge', 'sdk'].includes(e.origin.kind)) return { text: t.cancelled }
       return { text: await manual($, app, 'handoff') }
     }
     if (e.command === 'stopover-compact') return { text: await manual($, app, 'manual', e.args.trim()) }

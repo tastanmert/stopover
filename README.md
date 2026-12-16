@@ -168,4 +168,5 @@ MIT. See [LICENSE](LICENSE).
 - Notes in an Obsidian vault work: frontmatter and links stay as they are, and iCloud placeholders are handled.
 - Note paths can use `~`. Windows paths and notes with BOM or CRLF line endings work.
 - The status line shortens paths under your home folder to `~`.
+- `/stopover-handoff` works in the desktop app. Task notifications, schedules and other sessions can't start it.
 - Local audit log. No network requests.

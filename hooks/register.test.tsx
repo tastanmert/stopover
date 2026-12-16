@@ -1015,6 +1015,17 @@ test('Motor transcripti değiştirmeden önce görüntü alınır', async ($, on
   expect(d.disk.get(snapshot)).not.toContain('after compact')
 })
 
+for (const kind of ['sdk', 'task-notification', 'peer-send-message'] as const) {
+  test(`/stopover-handoff kaynağı ${kind}`, async ($, on) => {
+    const d = engine(on, $)
+    await start($)
+    const r = await $.command.run({ command: 'stopover-handoff', args: '', origin: { kind }, presentation: { isFullscreen: false, columns: 100 } })
+    await d.clock.settle()
+    if (kind === 'sdk') expect(d.prompts.length).toBe(1)
+    else { expect(r.text).toContain('İşlem iptal edildi.'); expect(d.prompts).toEqual([]) }
+  })
+}
+
 async function finishHandoff($: Engine, d: ReturnType<typeof engine>, age = 0) {
   await start($)
   await command($, 'stopover-handoff')
