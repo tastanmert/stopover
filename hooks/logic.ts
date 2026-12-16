@@ -8,16 +8,18 @@ export const MINUTE = 60_000
 export type Settings = {
   language: Language | 'auto'
   mode: 'manual' | 'auto'
+  meter: 'threshold' | 'always'
   compactAt: number
   handoffFile: string
 }
 
 export function settings(options: PluginOptions): Settings {
-  const { mode, language, compactAt, handoffFile } = options
+  const { mode, meter, language, compactAt, handoffFile } = options
   const path = typeof handoffFile === 'string' ? handoffFile.trim() : ''
   const limit = typeof compactAt === 'string' && /^\d+$/.test(compactAt.trim()) ? Number(compactAt) : compactAt
   return {
     mode: mode === 'auto' ? mode : 'manual',
+    meter: meter === 'always' ? meter : 'threshold',
     language: language === 'en' || language === 'tr' ? language : 'auto',
     compactAt: typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : 250000,
     handoffFile: /^(?:\/|[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$))/.test(path) && !/[\r\n]/.test(path) ? path : '',

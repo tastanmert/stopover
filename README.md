@@ -1,4 +1,4 @@
-# Stopover 1.0.0
+# Stopover 1.0.1
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -74,6 +74,7 @@ Set them in the plugin's options under `/plugin`, or in `~/.claude/settings.json
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `mode` | `manual` | `auto` lets Stopover write the note and compact on its own. `manual` only shows the row and runs commands. |
+| `meter` | `threshold` | `always` also shows a context row without buttons below the threshold and after dismissal. |
 | `compactAt` | `250000` | Token count at which Stopover starts. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
@@ -124,7 +125,7 @@ Results you may see in the log:
 
 ## Troubleshooting
 
-- **The row never shows up.** It only appears past the threshold, or when the cache is cold and the context is above 150,000 tokens. Run `/stopover` to see the numbers.
+- **The row never shows up.** With `meter` set to `threshold`, it appears at the threshold, or when the cache is cold and the context is at least 150,000 tokens. Run `/stopover` to see the numbers.
 - **`/stopover` is unknown.** Check `claude plugin list`. `stopover@stopover` and `stopover-relay@stopover` should both be enabled. Restart Claude Code after installing or updating.
 - **`failed:card-others-changed`.** Something else changed a part of the note that does not belong to a session section during the note turn. Stopover kept your conversation. Run `/stopover-compact` again.
 - **I want Claude Code's normal behaviour back for a session.** Run `/stopover manual`.
@@ -157,6 +158,10 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.0.1
+
+- Optional context row below the threshold: set `meter` to `always` to see the context, cache and mode at all times.
 
 ## 1.0.0
 

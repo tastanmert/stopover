@@ -10,7 +10,7 @@ test('version matches across README, manifests and marketplace', () => {
   const relay = JSON.parse(read('relay/.claude-plugin/plugin.json'))
   const readme = read('README.md')
   assert.equal(name, 'stopover')
-  assert.equal(version, '1.0.0')
+  assert.equal(version, '1.0.1')
   assert.equal(relay.name, 'stopover-relay')
   assert.equal(relay.version, version)
   assert.equal(relay.types, './types/index.d.ts')
@@ -25,7 +25,7 @@ test('version matches across README, manifests and marketplace', () => {
     plugins: [{ name, source: './' }, { name: relay.name, source: './relay' }],
   })
   assert.deepEqual(Object.fromEntries(Object.entries(userConfig).map(([key, value]) => [key, value.default])), {
-    mode: 'manual', compactAt: 250000, handoffFile: '', language: 'auto',
+    mode: 'manual', meter: 'threshold', compactAt: 250000, handoffFile: '', language: 'auto',
   })
 })
 

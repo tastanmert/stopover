@@ -10,13 +10,17 @@ const usage = (tokens: number, minutes = 60): SessionUsage => ({
 
 const defaults = settings({})
 
-test('Dört ayar ve dil seçimi', () => {
-  expect(defaults).toEqual({ mode: 'manual', compactAt: 250000, language: 'auto', handoffFile: '' })
-  const config = { mode: 'auto', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
+test('Ayar varsayılanları ve dil seçimi', () => {
+  expect(defaults).toEqual({ mode: 'manual', meter: 'threshold', compactAt: 250000, language: 'auto', handoffFile: '' })
+  const config = { mode: 'auto', meter: 'always', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
   expect(settings(config)).toEqual(config)
   expect(settings({ mode: 'off', compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual(defaults)
   for (const v of ['tr', 'TR', 'Turkish', 'TURKISH', 'TÜRKÇE', ' Türkçe ']) expect(detectLanguage(v)).toBe('tr')
   for (const v of ['en', 'unknown', null, 1]) expect(detectLanguage(v)).toBe('en')
+})
+
+test('Bilinmeyen meter ayarı threshold olur', () => {
+  expect(settings({ meter: 'off' }).meter).toBe('threshold')
 })
 
 test('Not yolu mutlak olmalı veya ev dizininden başlamalı', () => {

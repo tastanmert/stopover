@@ -1,6 +1,6 @@
 {
   "name": "stopover",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Saves and verifies a session note before compacting or clearing a Claude Code conversation.",
   "author": {
     "name": "tastanmert",
@@ -23,6 +23,16 @@
         "auto"
       ],
       "default": "manual"
+    },
+    "meter": {
+      "type": "string",
+      "title": "Context row",
+      "description": "Show the context row only near the threshold, or always.",
+      "options": [
+        "threshold",
+        "always"
+      ],
+      "default": "threshold"
     },
     "compactAt": {
       "type": "number",

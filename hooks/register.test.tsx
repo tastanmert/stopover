@@ -563,6 +563,42 @@ test('Küçük pencerede kapı etkin eşiği izler', auto, async ($, on) => {
   expect((await tool($)).deny).toContain('140000')
 })
 
+test('Always eşik altında bağlamı düğmesiz gösterir', { options: { meter: 'always', mode: 'auto', language: 'tr' } }, async ($, on) => {
+  const d = engine(on, $)
+  d.breakdown = summary
+  await start($)
+  d.measure(45000)
+  await d.clock.advance(2 * MINUTE)
+  const ui = await $.ui.mount(site)
+  expect(await shown(ui)).toBe('Stopover · Bağlam 45K / eşik 240K · önbellek 58 dk · Otomatik')
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('Varsayılan ayar eşik altında şeridi gizler', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  d.measure(45000)
+  const ui = await $.ui.mount(site)
+  expect(await shown(ui)).toBe('')
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  await ui.unmount()
+})
+
+test('Always eşik üstünde düğmeleri, vazgeçince sade satırı gösterir', { options: { meter: 'always', language: 'en' } }, async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  d.measure(270000)
+  const ui = await $.ui.mount(site)
+  expect(await shown(ui)).toBe('Context 270K / threshold 250K · cache 60 min')
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(3)
+  for (const key of ['compact', 'handoff', 'dismiss']) expect(await ui.find({ type: 'Button', key })).toBeDefined()
+  await ui.press({ key: 'dismiss' })
+  expect(await shown(ui)).toBe('Stopover · Context 270K / threshold 250K · cache 60 min · Manual')
+  expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
+  await ui.unmount()
+})
+
 for (const surface of ['desktop', 'terminal', 'vscode'] as const) {
   test('Şerit eşik ve soğuma olaylarında açılır / ' + surface, auto, async ($, on) => {
     const d = engine(on, $)

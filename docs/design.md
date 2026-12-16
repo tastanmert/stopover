@@ -1,4 +1,4 @@
-# Stopover 1.0.0 design
+# Stopover 1.0.1 design
 
 Stopover aims to manage long Claude Code sessions without disrupting the user, following the official guidance to run `/compact` while the cache is warm and save a note and run `/clear` when the work is done. The interface uses the user's language (`tr` or `en`).
 
@@ -10,11 +10,12 @@ Stopover aims to manage long Claude Code sessions without disrupting the user, f
 4. Each Stopover message visible in the chat is a single line in the user's language. The model receives detailed instructions as hidden context.
 5. Keep user settings to a minimum and use fixed internal rules.
 
-## Settings (four `userConfig` keys)
+## Settings
 
 | Key | Type | Default | Behavior |
 |---|---|---|---|
 | `mode` | string `manual` \| `auto` | `manual` | Manual mode enables the banner and commands only. Auto mode runs the card turn and compaction automatically and enables the tool gate. |
+| `meter` | string `threshold` \| `always` | `threshold` | Controls whether to show the plain context row. |
 | `compactAt` | number | 250000 | The value must be a positive safe integer. If the engine passes a string, `settings()` converts it to a number only if it consists entirely of digits. Stopover computes the effective threshold using the rules below. |
 | `handoffFile` | string | empty | An absolute path or a home-relative path starting with `~`. Stopover expands `~` using `HOME`, then `USERPROFILE` if `HOME` is unset. If the path is empty or invalid, including `~user/`, Stopover creates `~/.claude/stopover/notes/<proje>-<hash>.md`. It replaces characters matching `[^A-Za-z0-9._-]` in the project name with `-` and uses `root` for an empty name. A short hash of the full working directory distinguishes projects with the same name. |
 | `language` | string `auto` \| `en` \| `tr` | `auto` | In `auto`, Stopover uses `tr` if the `language` field in `~/.claude/settings.json` is `tr`, `tr-TR`, `turkish`, or `türkçe`, ignoring case. It uses `en` if it cannot read the setting or the setting specifies another language. |
@@ -45,9 +46,9 @@ The banner uses a single line with fixed columns, with text on the left and butt
 
 - At `tokens >= threshold`, the banner shows `Context 312K / threshold 250K · cache 7 min` (`Bağlam 312K / eşik 250K · önbellek 7 dk`) with Compact (Özetle), Hand off (Devret), and Dismiss (Vazgeç).
 - If the cache is cold and `tokens >= 150000`, it shows `Cache cold · next message costs ~12 times as much` (`Önbellek soğudu · sonraki mesaj ~12 kat pahalı`) with Hand off (Devret) and Dismiss (Vazgeç). A cold turn writes the full context to the cache at 1.25 times the input price for a 5-minute TTL or 2 times the input price for a 1-hour TTL. A warm turn reads from the cache at 0.1 times the input price. The ratio is the write multiplier divided by 0.1, rounded to an integer. Stopover keeps no pricing table.
-- In other cases, the banner stays hidden.
+- In other cases, the default `threshold` setting keeps the banner hidden.
 
-Dismiss (Vazgeç) hides the banner until the next threshold crossing or until the cache goes cold again. A regular chat message also hides it.
+Dismiss (Vazgeç) hides the banner until the next threshold crossing or until the cache goes cold again. A regular chat message also hides it. With `meter` set to `always`, a plain row shows the context, cache and configured mode below the threshold or after dismissal whenever the plugin is idle and the view allows the row.
 
 ### 2. Commands
 

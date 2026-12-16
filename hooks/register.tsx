@@ -880,7 +880,12 @@ export const register: Register = (on, options) => {
         hidden.cold = m.cold
       }
     }
-    if (app.dismissed || (!m.row && !app.late) || busy(app)) return next(e)
+    if (busy(app)) return next(e)
+    if (app.dismissed || (!m.row && !app.late)) {
+      if (app.config.meter !== 'always') return next(e)
+      const { Text } = $.ui.resolve(e)
+      return <Text wrap="truncate-end" dimColor>{'Stopover · ' + m.text + ' · ' + t.mode[state.mode ?? app.config.mode]}</Text>
+    }
     const { Box, Text, Button } = $.ui.resolve(e)
     const generation = app.generation
     const choose = async (action: 'manual' | 'handoff' | 'dismiss') => {
