@@ -155,11 +155,11 @@ const site = { plugin: 'stopover', component: 'AbovePrompt', surface: 'desktop',
 const panel = { ...site, props: { ...site.props, maxRows: 4 } }
 function config(on: On, deny?: string) {
   const writes: ConfigSetArgs[] = []
-  const provider = { plugin: 'stopover', tier: 'user' } as const
+  const provider = { plugin: 'stopover@stopover', tier: 'user' } as const
   on('config.list', () => ({ value: [
     { key: 'other.compactAt', label: '', kind: 'number', value: 0, provider: { ...provider, plugin: 'other' }, isLocked: false },
-    { key: 'stopover@test.compactAt', label: 'Limit', kind: 'number', value: 250000, provider, isLocked: false },
-    { key: 'stopover@test.mode', label: 'Mode', kind: 'choice', options: ['manual', 'auto'], value: 'manual', provider, isLocked: false },
+    { key: 'stopover.compactAt', label: 'Limit', kind: 'number', value: 250000, provider, isLocked: false },
+    { key: 'stopover.mode', label: 'Mode', kind: 'choice', options: ['manual', 'auto'], value: 'manual', provider, isLocked: false },
   ] }))
   on('config.set', (_, e) => {
     writes.push({ key: e.key, value: e.value })
@@ -777,7 +777,7 @@ test('Eşik kaydında yeniden kayıt kabuğu, paneli ve Türkçe bildirimi korur
     fs: { read: () => '{"language":"tr"}', exists: () => false },
     command: { register: ({ name }: { name: string }) => commands.push(name) },
     config: {
-      list: () => [{ key: 'stopover.compactAt', provider: { plugin: 'stopover' } }],
+      list: () => [{ key: 'stopover.compactAt', provider: { plugin: 'stopover@stopover' } }],
       set: ({ value }: { value: number }) => { compactAt = value; unloaded = true; return { value } },
     },
     ui: {
@@ -836,7 +836,7 @@ test('Panel listelenen anahtarla eşiği kaydeder ve planı yeniler', { options:
   const ui = await $.ui.mount(panel)
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'threshold-400000' })
-  expect(writes).toEqual([{ key: 'stopover@test.compactAt', value: 400000 }])
+  expect(writes).toEqual([{ key: 'stopover.compactAt', value: 400000 }])
   expect(d.toasts).toContain('Eşik 400K, tüm oturumlarda')
   expect((await command($, 'stopover')).text).toContain('eşik 400K')
   expect((await ui.find({ key: 'threshold-400000' }))?.props.variant).toBe('primary')
@@ -926,7 +926,7 @@ test('Genel mod değişikliği oturum modunu kaldırır, duraklatmayı korur', a
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'pause' })
   await ui.press({ key: 'auto' })
-  expect(writes).toEqual([{ key: 'stopover@test.mode', value: 'auto' }])
+  expect(writes).toEqual([{ key: 'stopover.mode', value: 'auto' }])
   expect(changes.at(-1)?.mode).toBe(null)
   expect(changes.at(-1)?.paused).toBe(true)
   expect(d.toasts).toContain('Otomatik mod, tüm oturumlarda')

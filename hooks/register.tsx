@@ -711,7 +711,9 @@ function nextStep(app: Stopover, state: StopoverSession, now: number) {
 async function saveSetting($: EngineInterface, app: Stopover, id: string, value: number | 'auto' | 'manual') {
   const t = messages[app.language]
   const field = typeof value === 'number' ? 'compactAt' : 'mode'
-  const row = (await $.config.list()).find(r => r.provider.plugin === 'stopover' && r.key.endsWith('.' + field))
+  // The engine names the provider with its marketplace (stopover@stopover) and keys the row by the bare name.
+  const ours = (plugin: string) => plugin === 'stopover' || plugin.startsWith('stopover@')
+  const row = (await $.config.list()).find(r => ours(r.provider.plugin) && r.key === 'stopover.' + field)
   if (!row) return $.ui.toast(t.failed)
   const notice = typeof value === 'number' ? t.thresholdSaved(tokens(value)) : t.modeSaved(t.modes[value])
   let previous: StopoverSession['mode'] = null

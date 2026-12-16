@@ -1,4 +1,4 @@
-# Stopover 1.0.3
+# Stopover 1.0.4
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -166,6 +166,10 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.0.4
+
+- The mode and threshold buttons in Settings now save. In 1.0.3 they showed "could not complete" because the plugin looked for its own settings under the wrong name.
 
 ## 1.0.3
 

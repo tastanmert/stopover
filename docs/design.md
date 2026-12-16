@@ -1,4 +1,4 @@
-# Stopover 1.0.3 design
+# Stopover 1.0.4 design
 
 Stopover aims to manage long Claude Code sessions without disrupting the user, following the official guidance to run `/compact` while the cache is warm and save a note and run `/clear` when the work is done. The interface uses the user's language (`tr` or `en`).
 
