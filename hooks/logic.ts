@@ -90,16 +90,16 @@ export function meter(u: SessionUsage, now: number, s: Settings, language: Langu
   const cache = u.promptCache
   const left = cache?.expiresAt === undefined ? undefined : Math.ceil((cache.expiresAt - now) / MINUTE)
   const cold = !!cache && (!cache.isWarm || (left !== undefined && left <= 0))
-  const label = cold ? t.cold : left === undefined ? t.unknown : t.remaining(left)
+  const cacheText = cold ? t.cold : left === undefined ? t.unknown : t.remaining(left)
   const limit = threshold(u, s, engine)
-  const text = t.context(n === undefined ? '?' : tokens(n), tokens(limit)) + ' · ' + label
+  const text = t.context(n === undefined ? '?' : tokens(n), tokens(limit))
   const level = n === undefined || n < limit ? 0 : n >= gateAt(u, s, engine) ? 2 : 1
   if (cold && (n ?? 0) >= 150000) {
     // Round the 12.5 tie to even, as in the 5-minute example.
     const ratio = (cache.ttl === '5m' ? 1.25 : 2) / 0.1
-    return { text, row: t.cost(ratio === 12.5 ? 12 : Math.round(ratio)), level, cold: true }
+    return { text, cacheText, row: t.cost(ratio === 12.5 ? 12 : Math.round(ratio)), level, cold: true }
   }
-  return { text, row: level ? text : null, level, cold: false }
+  return { text, cacheText, row: level ? cold ? text + ' · ' + t.cold : text : null, level, cold: false }
 }
 
 export function planAt(u: SessionUsage, now: number, s: Settings, idle: number, immediate = false, engine?: EngineLimits) {
@@ -227,9 +227,15 @@ export function mismatch(card: string, measured?: number) {
 export function ownedCardKey(before: string, heading: string, cardKey: string | null, id: string) {
   const key = headingKey(heading)
   if (!key) return null
-  if (cardKey !== null) return key === cardKey ? key : null
-  if (key === id.slice(0, 8)) return key
-  return before.replace(/^\uFEFF/, '').split(/\r?\n/).includes(heading) ? null : key
+  const lines = before.replace(/^\uFEFF/, '').split(/\r?\n/)
+  if (cardKey !== null && key !== cardKey) {
+    // A project protocol may key cards by its own session id. Take the new key only for a
+    // heading this turn added, and only while no section still carries the old key.
+    const stale = lines.some(line => /^#{1,2} /.test(line) && headingKey(line) === cardKey)
+    return stale || lines.includes(heading) ? null : key
+  }
+  if (cardKey !== null || key === id.slice(0, 8)) return key
+  return lines.includes(heading) ? null : key
 }
 
 export function instructions(focus: string | undefined, card: string, capture: { path: string; transcript: string; text: string }) {

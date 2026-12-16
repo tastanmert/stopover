@@ -62,7 +62,7 @@ test('Pencere sıfırsa veya yoksa yapılandırılan eşik geçerli', () => {
     if (missing) Reflect.deleteProperty(u.context, 'window')
     expect(threshold(u, config)).toBe(125000)
     expect(gateAt(u, config)).toBe(175000)
-    expect(meter(u, 0, config, 'tr').row).toContain('eşik 125K')
+    expect(meter(u, 0, config, 'tr').row).toContain('/ 125K')
   }
 })
 
@@ -72,7 +72,7 @@ test('Motor özetinden önce kart için 60K, kapı için 40K kalır', () => {
   expect(threshold(u, defaults, engine)).toBe(200000)
   expect(gateAt(u, defaults, engine)).toBe(220000)
   expect(planAt(u, 0, defaults, 0, false, engine)).toBe(50 * MINUTE)
-  expect(meter(u, 0, defaults, 'tr', engine).row).toContain('eşik 200K')
+  expect(meter(u, 0, defaults, 'tr', engine).row).toContain('/ 200K')
 })
 
 test('Motor özeti biliniyorsa kapı pencere ve eşik oranlarını kullanmaz', () => {
@@ -91,12 +91,12 @@ test('Etkin eşik, soğuk önbellek ve iki TTL', () => {
   expect(row(149999, 0)).toBeNull()
   expect(row(150000, 0)).toContain('~20 kat')
   expect(row(249999, 12)).toBeNull()
-  expect(row(312000, 7)).toBe('Bağlam 312K / eşik 250K · önbellek 7 dk')
+  expect(row(312000, 7)).toBe('Bağlam 312K / 250K')
   const u = usage(300000, 5)
   u.context.window = 200000
   expect(threshold(u, defaults)).toBe(120000)
   u.promptCache!.ttl = '5m'
-  expect(meter(u, 5 * MINUTE, defaults, 'tr').row).toBe('Önbellek soğudu · sonraki mesaj ~12 kat pahalı')
+  expect(meter(u, 5 * MINUTE, defaults, 'tr').row).toBe('önbellek soğudu, sonraki mesaj ~12 kat pahalı')
 })
 
 test('İki dakika boşta kalma ve sıcak önbellek', () => {
@@ -378,6 +378,15 @@ test('İlk yabancı başlık sahiplenilemez, yeni proje anahtarı kaydedilebilir
   expect(ownedCardKey(own, foreign, null, id)).toBe('custom')
   expect(ownedCardKey(foreign, foreign, 'custom', id)).toBe('custom')
   expect(ownedCardKey(foreign, own, 'custom', id)).toBeNull()
+})
+
+test('Eski anahtarlı bölüm yoksa proje protokolünün yeni anahtarı kabul edilir', () => {
+  const id = '1bdcee80-4854'
+  const before = '## 2026-12-17 02:02 · Paket · 5cbbc879\n- eski\n\n## 2026-12-16 · Başka · 0ff9aa05'
+  const updated = '## 2026-12-17 02:06 · Paket · 5cbbc879'
+  expect(ownedCardKey(before, updated, '1bdcee80', id)).toBe('5cbbc879')
+  expect(ownedCardKey(before, '## 2026-12-16 · Başka · 0ff9aa05', '1bdcee80', id)).toBeNull()
+  expect(ownedCardKey('## X · 1bdcee80\n' + before, updated, '1bdcee80', id)).toBeNull()
 })
 
 test('Composer isteği korunur, özet satırları elenir', () => {

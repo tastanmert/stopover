@@ -6,6 +6,7 @@ import { CARD_READY, HANDOFF_READY, cardHeading, cardPrompt, verifyCard, checked
   detectLanguage, gateAt, initial, instructions, maxThreshold, meter, MINUTE, mismatch, ownedCardKey, planAt, settings,
   recheckCard, shellOverrideAt, snapshotMarkdown, threshold, tokens, warm } from './logic'
 import { messages } from './i18n'
+import type { Language } from './i18n'
 import { createStopover } from './runtime'
 import type { Attempt, Capture, Card, CompactRequest, Job, Stopover, Waiting } from './runtime'
 
@@ -105,23 +106,35 @@ async function audit($: EngineInterface, app: Stopover, a: Attempt, result: stri
   } catch (error) { debug($, 'Günlük', error) }
 }
 
-async function history($: EngineInterface, brief = false) {
+async function history($: EngineInterface, language: Language, brief = false) {
+  const t = messages[language]
   try {
     const path = await storage($, 'log.jsonl')
     if (!await $.fs.exists(path)) return []
-    return (await $.fs.read(path)).split('\n').filter(Boolean).slice(brief ? -3 : -5).map(line => {
+    const lines = (await $.fs.read(path)).split('\n')
+    const rows: string[] = []
+    const limit = brief ? 3 : 5
+    for (let i = lines.length - 1; i >= 0 && rows.length < limit; i--) {
+      const line = lines[i]
+      if (!line?.trim()) continue
       const row = JSON.parse(line)
-      const count = (n: unknown) => typeof n === 'number' ? tokens(n) : '?'
-      const time = brief ? new Date(row.at).toTimeString().slice(0, 5) : row.at
       const result = String(row.result).replace(/[\r\n]/g, ' ').slice(0, 100)
-      return [time, row.kind, result, count(row.tokensBefore), brief ? '→' : '->', count(row.tokensAfter)].join(' ')
-    })
+      const label = t.event(row.kind, result)
+      if (brief && !label) continue
+      const date = new Date(row.at)
+      const time = date.toTimeString().slice(0, 5)
+      const day = brief ? '' : [date.getDate(), date.getMonth() + 1].map(n => String(n).padStart(2, '0')).join('.') + ' '
+      const counts = typeof row.tokensBefore === 'number' && typeof row.tokensAfter === 'number'
+        ? ' ' + tokens(row.tokensBefore) + ' → ' + tokens(row.tokensAfter) : ''
+      rows.push(day + time + ' ' + (label ?? result) + counts)
+    }
+    return brief ? rows : rows.reverse()
   } catch (error) { debug($, 'Günlük', error); return [] }
 }
 
 function recentHistory($: EngineInterface, app: Stopover, now: number) {
   if (!app.recent || now >= app.recent.expiresAt) {
-    app.recent = { expiresAt: now + 30_000, rows: history($, true).then(rows => rows.reverse().join(' · ')) }
+    app.recent = { expiresAt: now + 30_000, rows: history($, app.language, true).then(rows => rows.join(' · ')) }
   }
   return app.recent.rows
 }
@@ -715,7 +728,7 @@ async function saveSetting($: EngineInterface, app: Stopover, id: string, value:
   const ours = (plugin: string) => plugin === 'stopover' || plugin.startsWith('stopover@')
   const row = (await $.config.list()).find(r => ours(r.provider.plugin) && r.key === 'stopover.' + field)
   if (!row) return $.ui.toast(t.failed)
-  const notice = typeof value === 'number' ? t.thresholdSaved(tokens(value)) : t.modeSaved(t.modes[value])
+  const notice = typeof value === 'number' ? t.thresholdSaved(tokens(value)) : t.modeSaved(value)
   let previous: StopoverSession['mode'] = null
   if (field === 'mode') {
     await change($, id, s => {
@@ -988,8 +1001,8 @@ export const register: Register = (on, options) => {
     const state = await getState($, id)
     const { u, now, engine } = await measure($, app, id)
     const m = meter(u, now, app.config, app.language, engine)
-    const text = [m.text, t.mode[state.mode ?? app.config.mode], nextStep(app, state, now),
-      t.file + ' ' + await shown($, await handoffFile($, app)), t.history, ...await history($)].filter(Boolean).join(' · ').replace(/[\r\n]+/g, ' ')
+    const text = [m.text, m.cacheText, t.mode[state.mode ?? app.config.mode], nextStep(app, state, now),
+      t.file + ' ' + await shown($, await handoffFile($, app)), t.history, ...await history($, app.language)].filter(Boolean).join(' · ').replace(/[\r\n]+/g, ' ')
     return { text, isTextDisplayOnly: true }
   }).catch(($, _e, next) => {
     debug($, '/stopover', next.error.message)
@@ -1029,8 +1042,9 @@ export const register: Register = (on, options) => {
     const settingRows = narrow ? 2 : 1
     const effectiveMode = state.mode ?? app.config.mode
     const limit = maxThreshold(u, engine)
-    const label = plain ? 'Stopover · ' + m.text + ' · ' + t.mode[effectiveMode] : app.late ? t.late : m.row
-    const status = [label, nextStep(app, state, now)].filter(Boolean).join(' · ')
+    const label = plain ? 'Stopover · ' + m.text : app.late ? t.late : m.row
+    const cold = plain && m.cacheText === t.cold ? t.cold : ''
+    const status = [label, cold, t.mode[effectiveMode], nextStep(app, state, now)].filter(Boolean).join(' · ')
     const recent = rows >= settingRows + 2 ? await recentHistory($, app, now) : ''
     const choose = async (action: 'compact' | 'handoff' | 'note' | 'dismiss' | 'settings' | 'pause' | 'auto' | 'manual' | number) => {
       if (await $.session.id() !== id || generation !== app.generation || busy(app)) return
@@ -1055,9 +1069,12 @@ export const register: Register = (on, options) => {
         $.ui.toast(t.failed)
       }
     }
-    const thresholds = rows >= settingRows ? [150000, 250000, 400000, 600000].map(n =>
-      <Button key={'threshold-' + n} label={tokens(n)} dimColor={n > limit}
-        variant={app.config.compactAt === n ? 'primary' : 'secondary'} onPress={() => choose(n)} />) : null
+    const thresholds = rows >= settingRows ? [
+      <Text key="limit-label" dimColor>{t.limitLabel}</Text>,
+      ...[150000, 250000, 400000, 600000].map(n =>
+        <Button key={'threshold-' + n} label={tokens(n)} dimColor={n > limit}
+          variant={app.config.compactAt === n ? 'primary' : 'secondary'} onPress={() => choose(n)} />),
+    ] : null
     return <Box flexDirection="column">
       <Box flexDirection="row" flexWrap="nowrap" gap={1}>
         <Box flexGrow={1} flexShrink={1} minWidth={0}>
@@ -1071,6 +1088,7 @@ export const register: Register = (on, options) => {
         </Box>
       </Box>
       {rows >= 1 ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+        <Text dimColor>{t.modeLabel}</Text>
         {(['auto', 'manual'] as const).map(mode => <Button key={mode} label={t.modes[mode]}
           variant={effectiveMode === mode ? 'primary' : 'secondary'} onPress={() => choose(mode)} />)}
         {narrow ? null : thresholds}
@@ -1080,7 +1098,7 @@ export const register: Register = (on, options) => {
         <Button key="pause" label={state.paused ? t.resume : t.pause} variant="secondary" onPress={() => choose('pause')} />
         {!e.props.isWorking ? <Button key="note" label={t.note} variant="secondary" onPress={() => choose('note')} /> : null}
       </Box> : null}
-      {recent ? <Text wrap="truncate-end" dimColor>{recent}</Text> : null}
+      {recent ? <Text wrap="truncate-end" dimColor>{t.recent + recent}</Text> : null}
     </Box>
   }).catch(($, e, next) => { debug($, 'band', next.error.message); visibility($, app, e.surface, false); return next(e) })
 }

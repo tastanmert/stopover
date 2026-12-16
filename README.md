@@ -1,4 +1,4 @@
-# Stopover 1.0.4
+# Stopover 1.0.5
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -13,7 +13,7 @@ Without it, a long session ends in one of two ways. Claude Code's automatic comp
 - Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note keep separate sections, newest first, and Stopover leaves the other sections as they are.
 - In auto mode Stopover writes the note and compacts while the prompt cache is still warm, so the next message stays cheap. If the session keeps working past the threshold, it pauses new tool calls once and compacts before Claude Code's own auto-compaction would.
 - `/stopover-handoff` saves the note and clears the session. Your first message in the new session gets the saved section as hidden context, so Claude picks up where you left off.
-- Past the threshold, a row above the prompt shows context size, threshold and cache time. In chat Stopover shows one short line in your language (English or Turkish); the detailed instructions for Claude are sent as hidden context.
+- At the limit, the row above the prompt shows context size and whether auto compact is on. In chat, Stopover shows one short line in English or Turkish. Claude receives the detailed instructions as hidden context.
 - Stopover makes no network requests and no extra model calls to keep the cache warm. Snapshots and logs stay under `~/.claude/stopover/`.
 
 ## Requirements
@@ -43,17 +43,17 @@ Stopover starts in manual mode: it shows the status row and responds to its comm
 
 ## Using the status row
 
-Near the threshold the row above the prompt has Compact, Hand off and Dismiss buttons. Choose Settings to change the default mode or threshold for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the limit for the current window. Choose Settings again to close the panel.
+At the limit, use **Save and compact** to save the note and compact the conversation, **Save, new session** to save the note and start a new session, or **Hide** to hide the row. Open **Settings** to turn **Auto compact** on or off and set the **Limit** for all sessions. The presets are 150K, 250K, 400K and 600K. Choose a dimmed preset to see the limit for the current model. Choose **Settings** again to close the panel.
 
-Pause in this session stops automatic compaction and the tool gate until you choose Resume. You can still compact or hand off manually. Save note updates the note and leaves the conversation open.
+**Pause in this session** stops automatic compaction and the tool gate until you choose **Resume auto compact**. You can still compact or start a new session manually. **Save note only** updates the note and leaves the conversation open.
 
-The row shows when Stopover plans to compact or what it's waiting for. If there's room, the panel shows the last three log entries. To keep Settings visible below the threshold, set `meter` to `always` in `/config`.
+The row shows when Stopover plans to compact or what it's waiting for. If there's room, **Recent** shows up to three actions with their local times. To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `/stopover` | Shows context size, threshold, cache time, mode, note path and the last five log entries. |
+| `/stopover` | Shows context size, limit, cache time, auto compact status, note path and the last five log entries. |
 | `/stopover auto` or `/stopover manual` | Switches the mode for this session only. |
 | `/stopover-note` | Writes and verifies the note without compacting or clearing the conversation. |
 | `/stopover-compact [focus]` | Writes the note, verifies it, then compacts. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
@@ -106,7 +106,7 @@ Stopover reads the engine's real compaction window. On a model with a 1M context
 
 1. Once the context passes the threshold, Stopover waits for a quiet moment: at least two idle minutes, within the last ten minutes of the prompt cache. With the one-hour cache that is about 50 minutes after your last message. With the five-minute cache it is right after Claude finishes.
 2. The tool gate opens 40,000 tokens before Claude Code's own auto-compaction. If that point is unknown, it opens at 140% of the threshold or 85% of the window, whichever comes first. The gate blocks one tool call and asks Claude to wrap up. Then Stopover writes the note and compacts. Background shells and agents delay the gate until they finish or Claude Code is within 25,000 tokens of auto-compaction.
-3. Stopover runs at most two automatic rounds before you send another message. If you start typing or press Dismiss, a scheduled run is cancelled.
+3. Stopover runs at most two automatic rounds before you send another message. If you start typing or choose **Hide**, Stopover cancels the scheduled run.
 
 When Claude Code compacts on its own, Stopover leaves that summary alone. Afterwards it adds the snapshot path to your next message so Claude can recover details.
 
@@ -166,6 +166,11 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.0.5
+
+- Simpler labels: the row, buttons, settings panel and recent activity use plain words.
+- Save note works when the project's own card format puts a different session id in the heading than Stopover saw before.
 
 ## 1.0.4
 

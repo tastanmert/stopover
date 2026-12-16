@@ -1,4 +1,4 @@
-# Stopover 1.0.4 design
+# Stopover 1.0.5 design
 
 Stopover aims to manage long Claude Code sessions without disrupting the user, following the official guidance to run `/compact` while the cache is warm and save a note and run `/clear` when the work is done. The interface uses the user's language (`tr` or `en`).
 
@@ -44,28 +44,28 @@ Stopover installs `stopover-relay` as a dependency. The relay adds the `$.stopov
 
 The main row shows text on the left and buttons on the right. Both the banner and `/stopover` show the effective `threshold`. When Stopover schedules a job, the row shows the minutes remaining, rounded up. While the job waits, it shows the number of active agents and shells or says that the turn needs to finish. Cancelling or starting the job clears the wait reason.
 
-- At `tokens >= threshold`, the banner shows `Context 312K / threshold 250K · cache 7 min` (`Bağlam 312K / eşik 250K · önbellek 7 dk`) with Compact (Özetle), Hand off (Devret), and Dismiss (Vazgeç).
-- If the cache is cold and `tokens >= 150000`, it shows `Cache cold · next message costs ~12 times as much` (`Önbellek soğudu · sonraki mesaj ~12 kat pahalı`) with Hand off (Devret) and Dismiss (Vazgeç). A cold turn writes the full context to the cache at 1.25 times the input price for a 5-minute TTL or 2 times the input price for a 1-hour TTL. A warm turn reads from the cache at 0.1 times the input price. The ratio is the write multiplier divided by 0.1, rounded to an integer. Stopover keeps no pricing table.
+- At `tokens >= threshold`, the banner shows `Context 312K / 250K · Auto compact on` (`Bağlam 312K / 250K · Otomatik özet açık`) when auto compact is on. The buttons are Save and compact (Kaydet ve özetle), Save, new session (Kaydet, yeni oturum), and Hide (Gizle).
+- If the cache is cold and `tokens >= 150000`, the banner shows `cache cold, next message costs ~12x` (`önbellek soğudu, sonraki mesaj ~12 kat pahalı`) with Save, new session and Hide. A cold turn writes the full context to the cache at 1.25 times the input price for a 5-minute TTL or 2 times the input price for a 1-hour TTL. A warm turn reads from the cache at 0.1 times the input price. The ratio is the write multiplier divided by 0.1, rounded to an integer. Stopover keeps no pricing table.
 - In other cases, the default `threshold` setting keeps the banner hidden.
 
-Dismiss (Vazgeç) hides the banner until the next threshold crossing or until the cache goes cold again. A regular chat message also hides it. With `meter` set to `always`, a plain row shows the context, cache and configured mode below the threshold or after dismissal whenever the plugin is idle and the view allows the row.
+Hide (Gizle) hides the banner until the next threshold crossing or until the cache goes cold again. A regular chat message also hides it. With `meter` set to `always`, a plain row shows context size, limit and auto compact status below the threshold or after dismissal whenever the plugin is idle and the view allows the row. The row warns when the cache is cold. Cache time is available in `/stopover`.
 
 Settings appears on both rows. Pressing it toggles the panel for this session in memory. The panel uses the rows left in `maxRows` after the main row, in this order.
 
-1. Mode and threshold presets (150K, 250K, 400K, 600K). The primary buttons show the effective session mode and the saved threshold. Mobile, VS Code and terminals with fewer than 64 available columns use separate rows for mode and threshold. Presets above the window or engine limit appear dim. Pressing one shows the limit and skips the write.
-2. Pause in this session or Resume, and Save note while idle.
-3. The last three audit entries, newest first, with local time and token counts. Stopover caches them for 30 seconds and drops the cache on each audit write.
+1. Auto compact (On or Off) and Limit (150K, 250K, 400K, 600K). The primary buttons show the effective session mode and the saved limit. Mobile, VS Code and terminals with fewer than 64 available columns put the two labeled groups on separate rows. Presets above the window or engine limit appear dim. Pressing one shows the limit and skips the write.
+2. Pause in this session or Resume auto compact, plus Save note only while idle.
+3. Recent (Son) shows up to three actions, newest first. Each entry shows local time and includes token counts when both are available. Intermediate entries such as `card:inline` appear in `/stopover`. Stopover caches the panel list for 30 seconds and drops the cache on each audit write.
 
 Stopover finds its own `mode` and `compactAt` rows by provider and field in `$.config.list()`. It passes the listed key to `$.config.set()`, which writes the setting for all sessions. A refusal leaves the current value in place and displays the reason. Choosing a global mode clears the current session's mode override.
 
 Changing a setting reloads the plugin. Stopover keeps the open panel and background shell IDs in `$.state` for the life of the session. They survive a reload and stay out of the transcript, so resuming in a new process starts with no shells. The first activation to claim the pending confirmation shows it once. If `session.start` skips the new activation, the first banner draw, command or tool call initializes Stopover and rebuilds the schedule.
 
-The transcript stores `paused` separately from the mode. Older sessions default to `false`. While paused, the row says so, automatic jobs stay off and the tool gate passes calls through. Manual actions remain available. Changing the mode preserves the pause. Resume recalculates the schedule.
+The transcript stores `paused` separately from the mode. Older sessions default to `false`. While paused, the row says so, automatic jobs stay off and the tool gate passes calls through. Manual actions remain available. Changing the mode preserves the pause. Resume auto compact recalculates the schedule.
 
 ### 2. Commands
 
-- `/stopover` shows the context, threshold, cache, mode, note file, and last 5 audit entries. `/stopover auto` and `/stopover manual` change the mode for the current session. The persistent setting is `mode`. The command ignores leading and trailing whitespace and is case-insensitive. An unknown argument leaves the mode unchanged and shows one line of help.
-- `/stopover-note` and Save note start a `note` job. It uses the same origin rules as `/stopover-compact` and asks Claude only to update the session card. After checking ownership and verifying the card, Stopover records the `cardKey`, logs `saved:note` and shows a confirmation. It skips the snapshot and leaves the conversation open. A background shell can keep running. When the note succeeds or fails, Stopover recalculates the automatic schedule from the original idle time. The automatic counter and tool gate stay unchanged.
+- `/stopover` shows the context size, limit, cache time, auto compact status and note file. It lists up to five audit entries with local dates and times. `/stopover auto` and `/stopover manual` change the mode for the current session. The persistent setting is `mode`. The command ignores leading and trailing whitespace and is case-insensitive. An unknown argument leaves the mode unchanged and shows one line of help.
+- `/stopover-note` and Save note only start a `note` job. It uses the same origin rules as `/stopover-compact` and asks Claude only to update the session card. After checking ownership and verifying the card, Stopover records the `cardKey`, logs `saved:note` and shows a confirmation. It skips the snapshot and leaves the conversation open. A background shell can keep running. When the note succeeds or fails, Stopover recalculates the automatic schedule from the original idle time. The automatic counter and tool gate stay unchanged.
 - `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) writes and verifies the card, then compacts the session.
 - `/stopover-handoff` writes the card following the project's closing protocol. After verification, it runs `/clear`. It runs only when a person typed it: in the terminal, over Remote Control, or in an Agent SDK host such as the desktop app. Task notifications, schedules, other sessions and plugins get `cancelled`.
 
@@ -81,8 +81,11 @@ If the custom note does not exist yet, the card turn starts with empty content. 
 
 Stopover submits the card prompt with `$.prompt.submit({ text, consent })`. The `text` field is a single line in the user's language.
 
-- English: `Stopover: updating the session note, then compacting.` For a handoff, `Stopover: writing the session note, then clearing.`
-- Turkish: `Stopover: oturum notunu güncelleyip özetliyorum.` For a handoff, `Stopover: oturum notunu yazıp oturumu kapatıyorum.`
+| Action | English | Turkish |
+|---|---|---|
+| Save note only | `Stopover: saving the session note.` | `Stopover: oturum notunu kaydediyorum.` |
+| Save and compact | `Stopover: saving the note, then compacting.` | `Stopover: notu kaydedip sohbeti özetliyorum.` |
+| Save, new session | `Stopover: saving the note, then starting a new session.` | `Stopover: notu kaydedip yeni oturuma geçiyorum.` |
 
 Before submitting the card prompt, Stopover calls `armPrompt({ text, context })`. The relay adds the instruction only if `origin.kind === 'plugin'`, `origin.name === 'stopover'`, and the text matches the pending card prompt. If the relay is absent, Stopover makes the same check in its own `prompt.submit` hook. After `next({ ...e, context: [...(e.context ?? []), talimat] })` returns, Stopover marks the prompt as `injected` if the returned `context` contains the instruction (`talimat`). If the hook fails to run or the instruction is removed, Stopover appends the instruction to the card prompt text, resubmits it once, and logs `card:inline`. If the user has pressed Enter and cancelled the card in the meantime, `drop` stops the delayed card prompt.
 
@@ -132,7 +135,7 @@ After a denial, `gateDisabled` stays set. If the flow ends with `failed:*` or `s
 
 ### 7. Automatic mode
 
-At the end of a turn, if the context and cache meet the requirements, Stopover writes and verifies the card, then starts compaction. If the user types or clicks Dismiss (Vazgeç) in the banner, Stopover cancels the pending job.
+At the end of a turn, if the context and cache meet the requirements, Stopover writes and verifies the card, then starts compaction. If the user types or chooses Hide (Gizle) in the banner, Stopover cancels the pending job.
 
 Stopover delays the job for up to 10 minutes while the session is busy, a background shell is running, or a background agent is running or pending. If `engineAt` is known and `tokens >= engineAt - 25000`, Stopover ignores background shells and agents for this check. If the 10 minutes expire, Stopover logs `skipped:busy` and shows the banner. If the session becomes idle sooner, Stopover checks how late the job is against its original scheduled time before starting it.
 
@@ -157,5 +160,5 @@ node --test tests/
 - Returning a direct compaction message without calling `next` and falling back to the model summarizer on error.
 - Denying tool calls at the gate threshold in auto mode only and exempting tools used during the card turn.
 - Handling late timers and enforcing the consecutive automatic job limit.
-- Dismiss (Vazgeç) behavior.
+- Hide (Gizle) behavior.
 - Injecting the card into the new session after a handoff.
