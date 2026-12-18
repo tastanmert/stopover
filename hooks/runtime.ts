@@ -12,7 +12,7 @@ export type Job = {
 export type Capture = { path: string; transcript: string; text: string }
 export type Attempt = {
   id: string
-  kind: Job['kind'] | 'official'
+  kind: Job['kind'] | 'official' | 'auto-note'
   tokensBefore?: number
   started?: Promise<void>
   capture?: Capture
@@ -45,6 +45,7 @@ export type Stopover = {
   ready?: Promise<void>
   recent?: { expiresAt: number; rows: Promise<string> }
   tools: number
+  autoTimer?: Timer
   handoff?: { attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
   preparing?: Attempt
   card?: Card

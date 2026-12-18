@@ -1,6 +1,6 @@
-# Stopover 1.1.4 design
+# Stopover 1.2.0 design
 
-Stopover saves a session note on request. Claude Code handles idle compaction. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
+Stopover saves a session note on request or, in Auto mode, at the alert limit. Claude Code handles idle compaction. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
 
 ## Principles
 
@@ -15,6 +15,7 @@ Stopover saves a session note on request. Claude Code handles idle compaction. S
 | Key | Type | Default | Behavior |
 |---|---|---|---|
 | `meter` | string `threshold` \| `always` | `threshold` | Controls whether to show the plain context row. |
+| `mode` | string `manual` \| `auto` | `manual` | Only `auto` enables automatic notes. Unknown values fall back to `manual`. |
 | `compactAt` | number | 250000 | The value must be a positive safe integer. If the engine passes a string, `settings()` converts it to a number only if it consists entirely of digits. Stopover computes the effective threshold using the rules below. |
 | `handoffFile` | string | empty | An absolute path or a home-relative path starting with `~`. Stopover expands `~` using `HOME`, then `USERPROFILE` if `HOME` is unset. If the path is empty or invalid, including `~user/`, Stopover creates `~/.claude/stopover/notes/<proje>-<hash>.md`. It replaces characters matching `[^A-Za-z0-9._-]` in the project name with `-` and uses `root` for an empty name. A short hash of the full working directory distinguishes projects with the same name. |
 | `language` | string `auto` \| `en` \| `tr` | `auto` | In `auto`, Stopover uses `tr` if the `language` field in `~/.claude/settings.json` is `tr`, `tr-TR`, `turkish`, or `türkçe`, ignoring case. It uses `en` if it cannot read the setting or the setting specifies another language. |
@@ -39,17 +40,25 @@ At or above the effective threshold the row shows `Context 312K / 250K · past t
 
 Settings toggles the panel for this session. Each available row after the main row shows the next item.
 
-1. Limit offers 150K, 250K, 400K and 600K. The saved limit is selected. Dimmed presets show the model's maximum when pressed.
-2. Just save a note appears while idle.
-3. Recent shows up to three outcomes with local times, newest first. Counts appear when both token measurements are available. The panel caches the list for 30 seconds and invalidates it on each log write.
+1. Alert offers 150K, 250K, 400K and 600K. The saved limit is selected. Dimmed presets show the model's maximum when pressed. While idle, Just save a note shares this row or takes the next row on narrow screens.
+2. Mode offers Manual and Auto. The selected button uses the primary variant.
+3. History shows up to three outcomes with local times, newest first. Counts appear when both token measurements are available. The panel caches the list for 30 seconds and invalidates it on each log write.
 
-Stopover finds its `compactAt` row by key and provider in `$.config.list()` and writes the listed key with `$.config.set()`. A refusal leaves the value in place and displays the reason. A successful write can reload the plugin. The panel state, background shell IDs and pending confirmation live in session memory across reloads. The first activation to claim the confirmation shows it once.
+Stopover finds the `compactAt` and `mode` rows by key and provider in `$.config.list()` and writes the selected key with `$.config.set()` for all sessions. A refusal leaves the value in place and displays the reason. A successful write can reload the plugin. The panel state, background shell IDs and pending confirmation live in session memory across reloads. The first activation to claim the confirmation shows it once.
 
-Only the card key, post-compaction flag and pending reminder persist in the transcript. Stopover ignores extra fields in older transcripts and settings.
+The card key, post-compaction flag, `autoNoted` and pending reminder persist in the transcript. Older transcripts default to `autoNoted: false`. A legacy session mode cannot override the plugin setting.
+
+### Automatic notes
+
+After a main-agent answer, Stopover checks the effective threshold. It skips aborted turns, card turns and ongoing Stopover work. In Auto mode at or above the threshold, a card updated during that answer counts as the note. Stopover sets `autoNoted` and records `saved:fresh-card` without starting a model turn.
+
+Otherwise a three-second timer waits for Claude to become idle. Typing or starting another turn cancels it. The callback checks the session ID and generation, mode, current usage, pending work, tools and draft. A blocked callback leaves the next answer eligible. Once eligible, Stopover sets `autoNoted` before launching a `note` job without a user gesture. It never requests compaction or runs `/clear` in this path.
+
+Both paths log kind `auto-note`. A verified card logs `saved:note`. A refused submission logs `failed:card-submit` and keeps the flag set to prevent retries. The flag resets below the limit, on successful engine or Stopover compaction, on `/clear` and in a new session.
 
 ### 2. Commands
 
-- `/stopover` shows context size and the effective limit, followed by the note path and up to five recent entries with local dates and times.
+- `/stopover` shows context size and the effective limit, followed by the mode, note path and up to five recent entries with local dates and times.
 - `/stopover-note` and Just save a note start a `note` job. Stopover checks ownership and verifies the card, stores the `cardKey` and logs `saved:note`. It skips the snapshot and leaves the conversation open. A background shell can keep running.
 - `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) writes and verifies the card, then compacts the session.
 - `/stopover-handoff` normally writes the card following the project's closing protocol. After verification, it runs `/clear`. It runs only when a person typed it: in the terminal, over Remote Control, or in an Agent SDK host such as the desktop app. Task notifications, schedules, other sessions and plugins get `cancelled`.
@@ -73,6 +82,7 @@ Stopover submits the card prompt with `$.prompt.submit({ text, consent })`. The 
 | Action | English | Turkish |
 |---|---|---|
 | Just save a note | `Stopover: saving a session note.` | `Stopover: oturum notu alınıyor.` |
+| Auto | `Stopover: past the alert limit, saving a session note.` | `Stopover: bağlam uyarı sınırını geçti, oturum notu alınıyor.` |
 | Compact & continue | `Stopover: saving a note first, then compacting.` | `Stopover: önce not alınıyor, sonra sohbet özetlenecek.` |
 | Start fresh | `Stopover: saving a note first, then starting a fresh session.` | `Stopover: önce not alınıyor, sonra yeni oturum açılacak.` |
 

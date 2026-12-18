@@ -1,16 +1,23 @@
-# Stopover 1.1.4
+# Stopover 1.2.0
 
 ## User actions
 
-Only a button or command starts an attempt. The threshold controls the status row. The default is 250K tokens, subject to the [engine limits](design.md#internal-constants).
+In Manual mode (default), a button or command starts each attempt. The alert limit defaults to 250K tokens, subject to the [engine limits](design.md#internal-constants). Settings saves the mode and limit for all sessions.
 
 | Command | Button | Log kind | Success |
 | --- | --- | --- | --- |
 | `/stopover-note` | Just save a note | `note` | `saved:note` |
+| Automatic at the alert limit | Mode set to Auto | `auto-note` | `saved:note` or `saved:fresh-card` |
 | `/stopover-compact [focus]` | Compact & continue | `manual` | `compacted:summarizer` or `saved:engine-compacted` |
 | `/stopover-handoff` | Start fresh | `handoff` | `cleared` |
 
-`/stopover` displays status and up to five recent entries. The panel shows up to three outcomes. Both omit `started`.
+`/stopover` displays status, mode and up to five recent entries. The panel shows up to three outcomes when there is room below Mode. Both omit `started`.
+
+## Automatic notes
+
+Only an uninterrupted main-agent answer outside a card turn qualifies. With `mode=auto`, no Stopover job running and context at or above the effective limit, use the session section if the answer just updated it. Otherwise wait three seconds. Cancel on typing or a new turn. Check the same session and generation, Auto mode, threshold and idle status again. Skip silently if there is a draft, an active tool or another job. The next answer can qualify.
+
+Set `autoNoted` when accepting a fresh card or starting an automatic note. Keep it set even if the engine refuses submission. Reset it below the threshold, on successful compaction by either path, on `/clear` or in a new session. Auto only saves a note. Claude Code decides when to compact automatically.
 
 ## Card and session boundaries
 
@@ -26,6 +33,7 @@ Each attempt records `started` with its kind and initial token count before any 
 
 | Result | Meaning |
 | --- | --- |
+| `saved:fresh-card` | The main answer updated the section. Record only this result with kind `auto-note`, without `started` or a new model turn. |
 | `card:reused` | Handoff skipped the model turn and entered the clear flow. |
 | `card:inline` | The hidden instruction was missing. Stopover resubmitted it in the prompt. |
 | `card:numbers-mismatch` | A count in the note differs from the measurement by more than 25%. |

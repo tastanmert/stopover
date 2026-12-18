@@ -1,6 +1,7 @@
 export type StopoverSession = {
   cardKey: string | null
   afterCompact: boolean
+  autoNoted: boolean
   reminder: string | null
 }
 

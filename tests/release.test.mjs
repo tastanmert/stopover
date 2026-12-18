@@ -10,13 +10,14 @@ test('version matches across README, manifests and marketplace', () => {
   const relay = JSON.parse(read('relay/.claude-plugin/plugin.json'))
   const readme = read('README.md')
   assert.equal(name, 'stopover')
-  assert.equal(version, '1.1.4')
+  assert.equal(version, '1.2.0')
   assert.equal(relay.name, 'stopover-relay')
   assert.equal(relay.version, version)
   assert.equal(relay.types, './types/index.d.ts')
   assert.deepEqual(dependencies, [relay.name])
   assert.ok(readme.startsWith('# Stopover ' + version + '\n'))
   assert.ok(read('docs/design.md').startsWith('# Stopover ' + version + ' design\n'))
+  assert.ok(read('docs/stopover-spec.md').startsWith('# Stopover ' + version + '\n'))
   assert.ok(readme.includes('\n## ' + version + '\n\n- '))
   assert.ok(readme.includes('/plugin install stopover@stopover'))
   assert.deepEqual(JSON.parse(read('.claude-plugin/marketplace.json')), {
@@ -26,8 +27,9 @@ test('version matches across README, manifests and marketplace', () => {
     plugins: [{ name, source: './' }, { name: relay.name, source: './relay' }],
   })
   assert.deepEqual(Object.fromEntries(Object.entries(userConfig).map(([key, value]) => [key, value.default])), {
-    meter: 'threshold', compactAt: 250000, handoffFile: '', language: 'auto',
+    meter: 'threshold', compactAt: 250000, mode: 'manual', handoffFile: '', language: 'auto',
   })
+  assert.deepEqual(userConfig.mode.options, ['manual', 'auto'])
 })
 
 test('design doc uses the generic note path and the repo has no personal leftovers', () => {

@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
+import { messages } from './i18n'
 import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, ownedCardKey, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
   parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold } from './logic'
 
@@ -10,11 +11,24 @@ const usage = (tokens: number, minutes = 60): SessionUsage => ({
 
 const defaults = settings({})
 
-test('Eski ayarlar ve oturum alanları yok sayılır', () => {
+test('Eski oturum alanları yok sayılır', () => {
   const legacy = { ...initial, cardKey: 'abcd1234', mode: 'auto', automatic: 1, paused: true, gateDisabled: true, idleSince: 100 }
-  expect(settings({ mode: 'auto' })).toEqual(defaults)
   expect(checked(legacy)).toEqual({ ...initial, cardKey: 'abcd1234' })
 })
+
+test('Otomatik mod yalnız açıkça seçilince etkinleşir', () => {
+  expect(settings({ mode: 'auto' })).toEqual({ ...defaults, mode: 'auto' })
+  for (const mode of ['manual', 'unknown', 'AUTO', '']) expect(settings({ mode }).mode).toBe('manual')
+})
+
+for (const result of ['saved:note', 'saved:fresh-card']) {
+  test('Otomatik notun uzun ve kısa geçmiş etiketleri / ' + result, () => {
+    expect(messages.tr.event('auto-note', result)).toBe('otomatik not alındı')
+    expect(messages.tr.brief('auto-note', result)).toBe('oto not')
+    expect(messages.en.event('auto-note', result)).toBe('note saved automatically')
+    expect(messages.en.brief('auto-note', result)).toBe('auto note')
+  })
+}
 
 test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
   const u = usage(0)
@@ -24,8 +38,8 @@ test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
 })
 
 test('Ayar varsayılanları ve dil seçimi', () => {
-  expect(defaults).toEqual({ meter: 'threshold', compactAt: 250000, language: 'auto', handoffFile: '' })
-  const config = { meter: 'always', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
+  expect(defaults).toEqual({ meter: 'threshold', mode: 'manual', compactAt: 250000, language: 'auto', handoffFile: '' })
+  const config = { meter: 'always', mode: 'auto', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
   expect(settings(config)).toEqual(config)
   expect(settings({ compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual(defaults)
   for (const v of ['tr', 'TR', 'Turkish', 'TURKISH', 'TÜRKÇE', ' Türkçe ']) expect(detectLanguage(v)).toBe('tr')

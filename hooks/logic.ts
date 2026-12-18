@@ -9,16 +9,18 @@ export const MINUTE = 60_000
 export type Settings = {
   language: Language | 'auto'
   meter: 'threshold' | 'always'
+  mode: 'manual' | 'auto'
   compactAt: number
   handoffFile: string
 }
 
 export function settings(options: PluginOptions): Settings {
-  const { meter, language, compactAt, handoffFile } = options
+  const { meter, mode, language, compactAt, handoffFile } = options
   const path = typeof handoffFile === 'string' ? handoffFile.trim() : ''
   const limit = typeof compactAt === 'string' && /^\d+$/.test(compactAt.trim()) ? Number(compactAt) : compactAt
   return {
     meter: meter === 'always' ? meter : 'threshold',
+    mode: mode === 'auto' ? 'auto' : 'manual',
     language: language === 'en' || language === 'tr' ? language : 'auto',
     compactAt: typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : 250000,
     handoffFile: /^(?:\/|[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$))/.test(path) && !/[\r\n]/.test(path) ? path : '',
@@ -30,14 +32,14 @@ export function detectLanguage(value: unknown): Language {
 }
 
 export const initial: StopoverSession = {
-  cardKey: null, afterCompact: false, reminder: null,
+  cardKey: null, afterCompact: false, autoNoted: false, reminder: null,
 }
 
 export function checked(s: StopoverSession) {
   if (!s || typeof s.afterCompact !== 'boolean' ||
       (s.cardKey !== null && typeof s.cardKey !== 'string') ||
       (s.reminder !== null && typeof s.reminder !== 'string')) throw Error('Invalid session')
-  return { cardKey: s.cardKey, afterCompact: s.afterCompact, reminder: s.reminder }
+  return { cardKey: s.cardKey, afterCompact: s.afterCompact, autoNoted: s.autoNoted === true, reminder: s.reminder }
 }
 
 export function tokens(n: number) {

@@ -1,4 +1,4 @@
-# Stopover 1.1.4
+# Stopover 1.2.0
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -43,7 +43,11 @@ claude plugin install stopover@stopover
 
 At the limit, choose **Compact & continue** or **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, a short notice shows the before and after sizes and whether a backup copy was saved.
 
-Open **Settings** to save the note on its own or change the limit for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **Recent** shows the last three actions with their local times. Choose **Settings** again to close the panel.
+Open **Settings** to save just the note or change the alert limit and mode for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. Choose **Settings** again to close the panel.
+
+**Manual** is the default. Use a button or command to save a note. In **Auto**, when Claude finishes an answer at or above the limit, Stopover waits three seconds. If Claude is idle and the prompt box is empty, Stopover asks Claude to save just the note. Typing or starting another turn cancels the wait. If the answer already updated your session's section, Stopover skips the extra model turn.
+
+Stopover makes one automatic attempt per crossing, even if the request fails. It can try again after compaction, a new session or a drop below the limit. Auto never runs `/clear` or requests a summary. Claude Code still handles automatic compaction.
 
 To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
@@ -51,7 +55,7 @@ To keep **Settings** visible below the limit, set `meter` to `always` in `/confi
 
 | Command | What it does |
 | --- | --- |
-| `/stopover` | Shows the context size and limit, the note path and up to five recent log entries. |
+| `/stopover` | Shows the context size and limit, current mode, note path and up to five recent log entries. |
 | `/stopover-note` | Writes and verifies the note without compacting or clearing the conversation. |
 | `/stopover-compact [focus]` | Writes the note, verifies it, then compacts. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
 | `/stopover-handoff` | Writes the note, verifies it, then clears the session. The saved section is attached to your first message in the new session. |
@@ -66,6 +70,7 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
     "stopover@stopover": {
       "options": {
         "compactAt": 250000,
+        "mode": "manual",
         "handoffFile": "~/Documents/Notes/Claude sessions.md",
         "language": "auto"
       }
@@ -77,6 +82,7 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
+| `mode` | `manual` | Choose `auto` to save a note when context reaches the alert limit. |
 | `compactAt` | `250000` | Token count at which the row appears. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
@@ -110,6 +116,7 @@ Results you may see in the log:
 | --- | --- |
 | `started` | A requested action began. This entry appears only in the log file. |
 | `saved:note` | Stopover verified the note and left the conversation open. |
+| `saved:fresh-card` | The last answer updated the note. This and automatic `saved:note` entries have kind `auto-note`. |
 | `saved:engine-compacted` | Claude Code already compacted the conversation, so Stopover kept the verified note and skipped a second summary. |
 | `card:reused` | Handoff used the section updated during the last answered turn. |
 | `compacted:summarizer` | Claude Code compacted with the verified note and Stopover's instructions. |
@@ -153,6 +160,11 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.2.0
+
+- Settings now offers Manual and Auto. Auto saves a session note once at the alert limit when Claude is idle. Claude Code handles automatic compaction.
+- `/stopover` shows the current mode. History distinguishes automatic notes from manual saves.
 
 ## 1.1.4
 
