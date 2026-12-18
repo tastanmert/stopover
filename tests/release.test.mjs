@@ -10,7 +10,7 @@ test('version matches across README, manifests and marketplace', () => {
   const relay = JSON.parse(read('relay/.claude-plugin/plugin.json'))
   const readme = read('README.md')
   assert.equal(name, 'stopover')
-  assert.equal(version, '1.2.0')
+  assert.equal(version, '1.3.0')
   assert.equal(relay.name, 'stopover-relay')
   assert.equal(relay.version, version)
   assert.equal(relay.types, './types/index.d.ts')
@@ -29,6 +29,7 @@ test('version matches across README, manifests and marketplace', () => {
   assert.deepEqual(Object.fromEntries(Object.entries(userConfig).map(([key, value]) => [key, value.default])), {
     meter: 'threshold', compactAt: 250000, mode: 'manual', handoffFile: '', language: 'auto',
   })
+  assert.equal(userConfig.mode.description, "Manual: notes and compaction only from the buttons. Auto: at the alert limit, or before Claude Code's idle compaction, Stopover saves a note and then compacts once Claude is idle.")
   assert.deepEqual(userConfig.mode.options, ['manual', 'auto'])
 })
 

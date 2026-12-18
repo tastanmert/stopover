@@ -3,7 +3,7 @@ import { atom, memberOf, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionCompacted, SessionCompactResult } from 'claude-code'
 import type { StopoverLive, StopoverSession } from '../types'
 import { CARD_READY, HANDOFF_READY, cardHeading, cardPrompt, verifyCard, checked, desktopFallback,
-  detectLanguage, initial, instructions, maxThreshold, meter, MINUTE, mismatch, ownedCardKey, settings,
+  detectLanguage, IDLE_MIN, IDLE_NOTE_DELAY, initial, instructions, maxThreshold, meter, MINUTE, mismatch, ownedCardKey, settings,
   recheckCard, sameNote, sessionCard, snapshotMarkdown, threshold, tokens, warm } from './logic'
 import { messages } from './i18n'
 import type { Language } from './i18n'
@@ -88,7 +88,7 @@ async function audit($: EngineInterface, app: Stopover, a: Attempt, result: stri
   try {
     const path = await storage($, 'log.jsonl')
     const line = JSON.stringify({
-      at: new Date(await $.clock.now()).toISOString(), session: a.id, kind: a.kind, result,
+      at: new Date(await $.clock.now()).toISOString(), session: a.id, kind: a.kind, trigger: a.trigger, result,
       tokensBefore: r?.tokensBefore ?? a.tokensBefore ?? null, tokensAfter: r?.tokensAfter ?? null,
     })
     for (let i = 0; i < 5; i++) {
@@ -176,9 +176,11 @@ function busy(app: Stopover) {
   return !!(app.preparing || app.card || app.pendingCompact || app.queued)
 }
 
-function cancelAutoTimer(app: Stopover) {
+function cancelAutoTimers(app: Stopover) {
   app.autoTimer?.cancel()
   app.autoTimer = undefined
+  app.idleTimer?.cancel()
+  app.idleTimer = undefined
 }
 
 async function disarm($: EngineInterface) {
@@ -203,14 +205,20 @@ async function cancel($: EngineInterface, app: Stopover, result: string, keepHan
   if (attempt && !awaitingClear) {
     await (attempt.started ??= audit($, app, attempt, 'started'))
     await audit($, app, attempt, result)
+    // The user's own activity stopped the automatic job: let the next answer try again. Failures stay marked.
+    if (attempt.kind === 'auto-compact' && RETRYABLE.includes(result)) {
+      await change($, attempt.id, s => ({ ...s, autoNoted: false }))
+    }
   }
 }
+
+const RETRYABLE = ['skipped:edit', 'skipped:user-turn', 'skipped:blocked', 'skipped:replaced']
 
 // A successful /clear can change the session before classic.SessionStart arrives.
 function resetWork(app: Stopover) {
   const armed = app.card?.relay || app.pendingCompact?.card.relay
   app.generation++
-  cancelAutoTimer(app)
+  cancelAutoTimers(app)
   app.queued?.timer.cancel()
   app.queued = undefined
   app.pendingCompact = undefined
@@ -245,36 +253,40 @@ async function blocked($: EngineInterface, app: Stopover, job: Job, command = fa
   if (await $.session.id() !== job.id || app.generation !== job.generation) return t.cancelled
 }
 
-async function autoNote($: EngineInterface, app: Stopover, id: string, generation: number, turnId: string, noted: boolean) {
+async function scheduleAuto($: EngineInterface, app: Stopover, id: string, generation: number, turnId: string | undefined, noted: boolean) {
   const { u, engine } = await measure($, app, id)
   const count = u.context.tokens
   if (generation !== app.generation || count === undefined) return
-  cancelAutoTimer(app)
-  if (count < threshold(u, app.config, engine)) {
-    if (noted) await change($, id, s => ({ ...s, autoNoted: false }))
-    return
+  const idle = count < threshold(u, app.config, engine)
+  if (idle && noted) await change($, id, s => ({ ...s, autoNoted: false }))
+  if (idle ? count < IDLE_MIN : turnId === undefined || noted) return
+  if (generation !== app.generation || busy(app) || app.config.mode !== 'auto') return
+
+  const job: Job = { id, generation, kind: 'manual', auto: { trigger: idle ? 'idle' : 'limit', turnId } }
+  const key = idle ? 'idleTimer' : 'autoTimer'
+  function arm(delay: number, retries: number) {
+    const timer = $.clock.after(delay, async () => {
+      try {
+        if (app[key] !== timer || generation !== app.generation || app.config.mode !== 'auto' || busy(app)) return
+        if (await $.session.id() !== id) return
+        const { u, engine } = await measure($, app, id)
+        if (u.context.tokens === undefined || u.context.tokens < (idle ? IDLE_MIN : threshold(u, app.config, engine))) return
+        const reason = await blocked($, app, job)
+        if (app[key] !== timer || generation !== app.generation || busy(app)) return
+        if (reason) {
+          if (retries > 0 && await $.session.id() === id && app[key] === timer) arm(5 * MINUTE, retries - 1)
+          return
+        }
+        await change($, id, s => ({ ...s, autoNoted: true }))
+        if (app[key] !== timer || generation !== app.generation) return
+        app[key] = undefined
+        await launch($, app, job)
+      } catch (error) { debug($, 'auto-compact', error) }
+      finally { if (app[key] === timer) app[key] = undefined }
+    })
+    app[key] = timer
   }
-  if (noted || busy(app) || app.config.mode !== 'auto') return
-  if (app.freshCard?.id === id && app.freshCard.turnId === turnId) {
-    await change($, id, s => ({ ...s, autoNoted: true }))
-    await audit($, app, { id, kind: 'auto-note', tokensBefore: count }, 'saved:fresh-card')
-    return
-  }
-  const job: Job = { id, generation, kind: 'note' }
-  const timer = $.clock.after(3000, async () => {
-    try {
-      if (app.autoTimer !== timer || busy(app) || app.config.mode !== 'auto') return
-      const { u, engine } = await measure($, app, id)
-      if (u.context.tokens === undefined || u.context.tokens < threshold(u, app.config, engine)) return
-      if (await blocked($, app, job) || app.autoTimer !== timer || busy(app)) return
-      await change($, id, s => ({ ...s, autoNoted: true }))
-      if (app.autoTimer !== timer || generation !== app.generation) return
-      app.autoTimer = undefined
-      await launch($, app, job)
-    } catch (error) { debug($, 'auto-note', error) }
-    finally { if (app.autoTimer === timer) app.autoTimer = undefined }
-  })
-  app.autoTimer = timer
+  arm(idle ? IDLE_NOTE_DELAY : 3000, idle ? 2 : 0)
 }
 
 async function manual($: EngineInterface, app: Stopover, kind: Job['kind'], focus?: string, button = false) {
@@ -293,8 +305,8 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
   if (job.generation !== app.generation || busy(app)) return t.cancelled
   const { id, kind, focus } = job
   // Only a button press or a typed command supplies consent.
-  const automatic = kind === 'note' && consent === undefined
-  const attempt: Attempt = { id, kind: automatic ? 'auto-note' : kind }
+  const automatic = consent === undefined ? job.auto : undefined
+  const attempt: Attempt = { id, kind: automatic ? 'auto-compact' : kind, trigger: automatic?.trigger }
   app.preparing = attempt
   try {
     const { u, now: requestedAt, engine } = await measure($, app, id)
@@ -315,13 +327,20 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     }
     const path = await handoffFile($, app)
     const instruction = cardPrompt(path, id, u.context.tokens, threshold(u, app.config, engine), kind, focus)
-    const text = automatic ? t.autoWriting : kind === 'note' ? t.writing : kind === 'handoff' ? t.closing : t.card
+    const text = automatic ? (automatic.trigger === 'idle' ? t.idleCompacting : t.autoCompacting)
+      : kind === 'note' ? t.writing : kind === 'handoff' ? t.closing : t.card
     const card: Card = { ...job, requestedAt, attempt, path, before: '', windows: [], instruction, text,
       inline: false, relay: false, injected: false }
     if (app.preparing !== attempt) return t.cancelled
     app.preparing = undefined
     app.card = card
     const fresh = app.freshCard
+    if (automatic && fresh?.id === id && fresh.turnId === automatic.turnId && fresh.path === path) {
+      await audit($, app, attempt, 'card:reused')
+      if (app.card !== card) return t.cancelled
+      await compactCard($, app, card, fresh.block)
+      return
+    }
     if (kind === 'handoff' && !warm(u, requestedAt) && fresh?.id === id && fresh.path === path) {
       const key = (await getState($, id)).cardKey
       const current = key && sessionCard(await $.fs.read(path).catch(() => ''), key)
@@ -426,7 +445,7 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
     if (kind === 'note') {
       app.card = undefined
       await audit($, app, attempt, 'saved:note')
-      $.ui.toast(attempt.kind === 'auto-note' ? t.autoSaved : t.saved)
+      $.ui.toast(t.saved)
       await refresh($)
       return
     }
@@ -434,14 +453,18 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
       await clear($, app, card, block, await $.clock.now(), 0)
       return
     }
-    if (card.engineCompacted) return await alreadyCompacted($, app)
-    const capture = attempt.capture
-    if (!capture) return void await stop($, app, card, 'failed:snapshot', t.snapshotFailed)
-    await compact($, app, { card, block, capture, instructions: instructions(card.focus, block, capture) })
+    await compactCard($, app, card, block)
   } catch (error) {
     debug($, 'verify', error)
     await stop($, app, card, 'failed:card', t.cardFailed)
   }
+}
+
+async function compactCard($: EngineInterface, app: Stopover, card: Card, block: string) {
+  if (card.engineCompacted) return alreadyCompacted($, app)
+  const capture = card.attempt.capture
+  if (!capture) return void await stop($, app, card, 'failed:snapshot', messages[app.language].snapshotFailed)
+  await compact($, app, { card, block, capture, instructions: instructions(card.focus, block, capture) })
 }
 
 async function clear($: EngineInterface, app: Stopover, card: Card, block: string, start: number, index: number) {
@@ -518,7 +541,8 @@ async function finish($: EngineInterface, app: Stopover, req: CompactRequest, re
   app.dismissed = undefined
   await change($, card.id, s => ({ ...s, afterCompact: true, autoNoted: false }))
   await refreshEngine($, app, card.id)
-  $.ui.toast(messages[app.language].done)
+  const t = messages[app.language]
+  $.ui.toast(card.attempt.kind === 'auto-compact' ? t.autoDone : t.done)
 }
 
 async function compact($: EngineInterface, app: Stopover, req: CompactRequest) {
@@ -592,6 +616,7 @@ async function alreadyCompacted($: EngineInterface, app: Stopover) {
 }
 
 async function official($: EngineInterface, app: Stopover, result: SessionCompacted, capture?: Capture, auto = false) {
+  cancelAutoTimers(app)
   const id = await $.session.id()
   const waiting = app.pendingCompact ?? app.queued
   // Tell the user about a compaction they did not ask for, unless a Stopover job reports it instead.
@@ -691,7 +716,7 @@ async function saveSetting($: EngineInterface, app: Stopover, id: string, value:
     if (typeof result.value === 'number') app.config.compactAt = result.value
     if (result.value === 'manual' || result.value === 'auto') {
       app.config.mode = result.value
-      if (result.value === 'manual') cancelAutoTimer(app)
+      if (result.value === 'manual') cancelAutoTimers(app)
     }
     await showNotice($, id)
     await refresh($)
@@ -735,7 +760,7 @@ export const register: Register = (on, options) => {
     try {
       await bindHandoff($, app, e.source, e.session_id)
       if (e.source === 'clear') {
-        cancelAutoTimer(app)
+        cancelAutoTimers(app)
         await change($, e.session_id, s => ({ ...s, autoNoted: false }))
       }
     } catch (error) { debug($, 'handoff', error) }
@@ -811,7 +836,7 @@ export const register: Register = (on, options) => {
   })
 
   on('prompt.edit', async ($, e, next) => {
-    if (e.inputText) cancelAutoTimer(app)
+    if (e.inputText) cancelAutoTimers(app)
     if (e.inputText && (busy(app) || app.handoff)) {
       await cancel($, app, 'skipped:edit')
       await dismiss($, app)
@@ -823,7 +848,7 @@ export const register: Register = (on, options) => {
     if (e.origin?.kind === 'plugin' && e.origin.name === 'stopover') {
       const card = app.card
       const t = messages[app.language]
-      if (!card && [t.card, t.closing, t.writing, t.autoWriting].some(text => e.text === text ||
+      if (!card && [t.card, t.closing, t.writing, t.autoWriting, t.autoCompacting, t.idleCompacting].some(text => e.text === text ||
           (e.text.startsWith(text + ' ') && e.text.includes('STOPOVER-CARD:')))) return { drop: t.cancelled }
       if (card && !card.relay && !card.inline && card.text === e.text) {
         const result = await next({ ...e, context: [...(e.context ?? []), card.instruction] })
@@ -863,6 +888,7 @@ export const register: Register = (on, options) => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
+    cancelAutoTimers(app)
     try {
       const generation = app.generation
       const card = app.card
@@ -883,8 +909,8 @@ export const register: Register = (on, options) => {
       } else {
         const id = await $.session.id()
         const state = await change($, id, s => ({ ...s, afterCompact: s.afterCompact && !answered && !e.usage }))
-        if (answered && !busy(app) && (app.config.mode === 'auto' || state.autoNoted)) {
-          await autoNote($, app, id, generation, e.turnId, state.autoNoted)
+        if (!busy(app) && (app.config.mode === 'auto' || (answered && state.autoNoted))) {
+          await scheduleAuto($, app, id, generation, answered ? e.turnId : undefined, state.autoNoted)
         }
       }
     } catch (error) { debug($, 'turn', error) }

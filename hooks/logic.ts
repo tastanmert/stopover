@@ -6,6 +6,8 @@ import { messages } from './i18n'
 import type { Language } from './i18n'
 
 export const MINUTE = 60_000
+export const IDLE_MIN = 200_000
+export const IDLE_NOTE_DELAY = 45 * MINUTE
 export type Settings = {
   language: Language | 'auto'
   meter: 'threshold' | 'always'

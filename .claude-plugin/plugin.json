@@ -1,6 +1,6 @@
 {
   "name": "stopover",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Saves and verifies a session note before compacting or clearing a Claude Code conversation.",
   "author": {
     "name": "tastanmert",
@@ -33,7 +33,7 @@
     "mode": {
       "type": "string",
       "title": "Mode",
-      "description": "Manual: notes only from the buttons. Auto: past the alert limit, Stopover saves the note on its own; Claude Code still does the compacting.",
+      "description": "Manual: notes and compaction only from the buttons. Auto: at the alert limit, or before Claude Code's idle compaction, Stopover saves a note and then compacts once Claude is idle.",
       "options": [
         "manual",
         "auto"

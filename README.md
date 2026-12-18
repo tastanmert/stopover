@@ -1,10 +1,10 @@
-# Stopover 1.2.0
+# Stopover 1.3.0
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
 Stopover saves a Markdown note when you ask Claude Code to compact a conversation or start a new session. It checks the note on disk before it acts. You can also save the note and keep working in the same session.
 
-Claude Code handles idle compaction for long sessions, and Stopover adds a snapshot and a reminder each time the engine compacts the conversation.
+In Auto mode, Stopover saves a note and asks Claude Code to compact when the session is idle. If Claude Code compacts first, Stopover saves a snapshot and adds a reminder to your next message.
 
 ![Stopover in a terminal session: the row above the prompt passes the threshold, /stopover-compact writes the session note, checks it and compacts the conversation](assets/demo.gif)
 
@@ -45,9 +45,16 @@ At the limit, choose **Compact & continue** or **Start fresh**. **Hide** dismiss
 
 Open **Settings** to save just the note or change the alert limit and mode for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. Choose **Settings** again to close the panel.
 
-**Manual** is the default. Use a button or command to save a note. In **Auto**, when Claude finishes an answer at or above the limit, Stopover waits three seconds. If Claude is idle and the prompt box is empty, Stopover asks Claude to save just the note. Typing or starting another turn cancels the wait. If the answer already updated your session's section, Stopover skips the extra model turn.
+**Manual** is the default. Use a button or command to save a note or compact the conversation.
 
-Stopover makes one automatic attempt per crossing, even if the request fails. It can try again after compaction, a new session or a drop below the limit. Auto never runs `/clear` or requests a summary. Claude Code still handles automatic compaction.
+**Auto** saves a note, checks it on disk and asks Claude Code to compact. It never runs `/clear`.
+
+- At or above the alert limit, Stopover waits three seconds after Claude finishes an answer. If the answer already updated your section, Stopover uses it without another model turn.
+- From 200K tokens up to the alert limit, Stopover waits 45 minutes after the last turn. This gives it a chance to save the note before Claude Code's idle compaction. If your computer sleeps, Claude Code may compact first.
+
+Typing or sending a message cancels the wait, as does starting another turn. Switching to Manual, clearing or changing sessions, and a successful engine compaction also cancel it. Claude must be idle with an empty prompt box and no running tools or background shells. If blocked at the limit, Stopover checks again after the next answer. After the 45-minute wait it can retry twice, five minutes apart.
+
+Once work starts at the limit, Stopover makes one attempt per crossing, even if it fails. If you stop it by typing or sending a message, the next answer can start it again. Compaction, a new session or a drop below the limit also lets it try again.
 
 To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
@@ -82,7 +89,7 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
-| `mode` | `manual` | Choose `auto` to save a note when context reaches the alert limit. |
+| `mode` | `manual` | Choose `auto` to save a note and compact at the limit or after 45 minutes idle from 200K tokens. |
 | `compactAt` | `250000` | Token count at which the row appears. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
@@ -110,15 +117,15 @@ Point `handoffFile` at a note in your vault:
 | `~/.claude/stopover/snapshots/<session>/` | A Markdown snapshot of the recent conversation, taken before each compaction. Secrets in common formats are masked, but treat these files as private. |
 | `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
 
-Results you may see in the log:
+Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
 
 | Result | Meaning |
 | --- | --- |
 | `started` | A requested action began. This entry appears only in the log file. |
 | `saved:note` | Stopover verified the note and left the conversation open. |
-| `saved:fresh-card` | The last answer updated the note. This and automatic `saved:note` entries have kind `auto-note`. |
+| `saved:fresh-card` | In 1.2.0, the last answer updated the note. Older automatic saves use kind `auto-note`. |
 | `saved:engine-compacted` | Claude Code already compacted the conversation, so Stopover kept the verified note and skipped a second summary. |
-| `card:reused` | Handoff used the section updated during the last answered turn. |
+| `card:reused` | Auto or handoff used the section updated during the last answer. |
 | `compacted:summarizer` | Claude Code compacted with the verified note and Stopover's instructions. |
 | `cleared` | Handoff finished and the session was cleared. |
 | `compacted` (kind `official`) | Claude Code compacted on its own. Stopover did not change it. |
@@ -161,9 +168,15 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 
 MIT. See [LICENSE](LICENSE).
 
+## 1.3.0
+
+- Auto now saves a note and compacts once Claude is idle. At the alert limit, it waits three seconds after an answer.
+- Below the limit, sessions with at least 200K tokens get the same treatment after 45 minutes of inactivity, ahead of Claude Code's idle compaction.
+- An automatic job you stop by typing can start again after the next answer.
+
 ## 1.2.0
 
-- Settings now offers Manual and Auto. Auto saves a session note once at the alert limit when Claude is idle. Claude Code handles automatic compaction.
+- Settings now offers Manual and Auto. Auto saves a session note once at the alert limit when Claude is idle. In 1.2.0, only Claude Code initiated automatic compaction.
 - `/stopover` shows the current mode. History distinguishes automatic notes from manual saves.
 
 ## 1.1.4

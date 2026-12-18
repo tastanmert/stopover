@@ -1,11 +1,12 @@
 export type Language = 'tr' | 'en'
 
 function activity(labels: {
-  note: string; autoNote: string; official: string; auto: string; compacted: string; cleared: string
+  note: string; autoNote: string; autoCompact: string; official: string; auto: string; compacted: string; cleared: string
   skipped: string; busy: string; changed: string; notCleared: string; engine: string
   failed: string; noteFailed: string
 }) {
   return (kind: unknown, result: string) => {
+    if (kind === 'auto-compact' && result === 'compacted:summarizer') return labels.autoCompact
     if (kind === 'auto-note' && (result === 'saved:note' || result === 'saved:fresh-card')) return labels.autoNote
     if (result === 'saved:note' || result === 'saved:engine-compacted') return labels.note
     if (result === 'compacted' || result.startsWith('compacted:')) {
@@ -29,10 +30,12 @@ export const messages = {
     compact: 'Özetle, devam et', handoff: 'Yeni oturuma geç', dismiss: 'Gizle',
     settings: 'Ayarlar', contextLabel: 'Bağlam', limitLabel: 'Uyarı',
     modeLabel: 'Mod', modes: { manual: 'Manuel', auto: 'Otomatik' },
-    autoEnabled: (n: string) => 'Otomatik: bağlam ' + n + ' olunca not kendiliğinden alınacak. Özeti Claude Code yapar.',
+    autoEnabled: (n: string) => 'Otomatik: bağlam ' + n + ' olunca önce not alınır, Claude boşta kalınca sohbet özetlenir.',
     manualEnabled: 'Manuel: not yalnız düğmeyle alınır.',
     autoWriting: 'Stopover: bağlam uyarı sınırını geçti, oturum notu alınıyor.',
-    autoSaved: 'Not kendiliğinden alındı. Sohbet olduğu gibi duruyor.',
+    autoCompacting: 'Stopover: bağlam uyarı sınırını geçti. Önce not alınıyor, sonra sohbet özetlenecek.',
+    idleCompacting: 'Stopover: oturum uzun süredir boşta. Önce not alınıyor, sonra sohbet özetlenecek.',
+    autoDone: 'Not alındı ve sohbet özetlendi.',
     maxThreshold: (n: string) => 'Bu model en fazla ' + n + ' alıyor',
     thresholdSaved: (n: string) => 'Bağlam ' + n + ' olunca uyaracağım (tüm oturumlar)',
     note: 'Sadece not al', writing: 'Stopover: oturum notu alınıyor.',
@@ -54,7 +57,7 @@ export const messages = {
     draft: 'Yazı kutusunda gönderilmemiş metin var. Gönder ya da sil, sonra tekrar dene.',
     file: 'Not dosyası', history: 'Son kayıtlar', recent: 'Geçmiş', focus: '[neyi korusun]',
     event: activity({
-      autoNote: 'otomatik not alındı',
+      autoNote: 'otomatik not alındı', autoCompact: 'otomatik not + özet',
       note: 'not alındı', official: 'Claude Code otomatik özetledi', auto: 'otomatik özetlendi',
       compacted: 'not alındı, özetlendi', cleared: 'not alındı, yeni oturum açıldı',
       skipped: 'yapılmadı', busy: 'yapılmadı, Claude çalışıyordu', changed: 'yapılmadı, oturum değişti',
@@ -62,7 +65,7 @@ export const messages = {
       failed: 'hata oldu', noteFailed: 'not alınamadı',
     }),
     brief: activity({
-      autoNote: 'oto not',
+      autoNote: 'oto not', autoCompact: 'oto not + özet',
       note: 'not alındı', official: 'oto özet', auto: 'oto özet', compacted: 'not + özet', cleared: 'not + yeni oturum',
       skipped: 'yapılmadı', busy: 'yapılmadı', changed: 'yapılmadı', notCleared: 'yeni oturum açılmadı',
       engine: 'yapılmadı', failed: 'hata', noteFailed: 'not alınamadı',
@@ -80,10 +83,12 @@ export const messages = {
     compact: 'Compact & continue', handoff: 'Start fresh', dismiss: 'Hide',
     settings: 'Settings', contextLabel: 'Context', limitLabel: 'Alert',
     modeLabel: 'Mode', modes: { manual: 'Manual', auto: 'Auto' },
-    autoEnabled: (n: string) => 'Auto: Stopover will save a note when context reaches ' + n + '. Claude Code handles compaction.',
+    autoEnabled: (n: string) => 'Auto: at ' + n + ' Stopover saves a note, then compacts once Claude is idle.',
     manualEnabled: 'Manual: use the buttons to save a note.',
     autoWriting: 'Stopover: past the alert limit, saving a session note.',
-    autoSaved: 'Note saved automatically. The conversation is unchanged.',
+    autoCompacting: 'Stopover: past the alert limit. Saving a note, then compacting the conversation.',
+    idleCompacting: 'Stopover: the session has been idle. Saving a note, then compacting the conversation.',
+    autoDone: 'Note saved and the conversation compacted.',
     maxThreshold: (n: string) => 'This model goes up to ' + n,
     thresholdSaved: (n: string) => 'Will alert at ' + n + ' (all sessions)',
     note: 'Just save a note', writing: 'Stopover: saving a session note.',
@@ -105,7 +110,7 @@ export const messages = {
     draft: 'There is unsent text in the prompt box. Send or clear it, then try again.',
     file: 'Note', history: 'Recent activity', recent: 'History', focus: '[focus]',
     event: activity({
-      autoNote: 'note saved automatically',
+      autoNote: 'note saved automatically', autoCompact: 'auto note + compact',
       note: 'note saved', official: 'Claude Code auto-compacted', auto: 'auto-compacted',
       compacted: 'note saved, compacted', cleared: 'note saved, fresh session',
       skipped: 'not done', busy: 'not done, Claude was working', changed: 'not done, session changed',
@@ -113,7 +118,7 @@ export const messages = {
       failed: 'failed', noteFailed: 'note failed',
     }),
     brief: activity({
-      autoNote: 'auto note',
+      autoNote: 'auto note', autoCompact: 'auto note + compact',
       note: 'note saved', official: 'auto compact', auto: 'auto compact', compacted: 'note + compact', cleared: 'note + fresh session',
       skipped: 'not done', busy: 'not done', changed: 'not done', notCleared: 'no fresh session',
       engine: 'not done', failed: 'failed', noteFailed: 'note failed',

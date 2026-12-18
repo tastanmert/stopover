@@ -30,6 +30,37 @@ for (const result of ['saved:note', 'saved:fresh-card']) {
   })
 }
 
+test('Otomatik özet geçmişte ayrı gösterilir, hatalar ve iptaller ortak etiketleri kullanır', () => {
+  const result = 'compacted:summarizer'
+  expect(messages.tr.event('auto-compact', result)).toBe('otomatik not + özet')
+  expect(messages.tr.brief('auto-compact', result)).toBe('oto not + özet')
+  expect(messages.en.event('auto-compact', result)).toBe('auto note + compact')
+  expect(messages.en.brief('auto-compact', result)).toBe('auto note + compact')
+  for (const t of [messages.tr, messages.en]) {
+    for (const label of [t.event, t.brief]) {
+      expect(label('auto-compact', 'failed:card')).toBe(label('manual', 'failed:card'))
+      expect(label('auto-compact', 'skipped:edit')).toBe(label('manual', 'skipped:edit'))
+    }
+  }
+})
+
+test('Mod bildirimleri etkin eşiği ve işlemi açıklar', () => {
+  expect(messages.tr.autoEnabled('400K')).toBe('Otomatik: bağlam 400K olunca önce not alınır, Claude boşta kalınca sohbet özetlenir.')
+  expect(messages.en.autoEnabled('400K')).toBe('Auto: at 400K Stopover saves a note, then compacts once Claude is idle.')
+  expect(messages.tr.manualEnabled).toBe('Manuel: not yalnız düğmeyle alınır.')
+  expect(messages.en.manualEnabled).toBe('Manual: use the buttons to save a note.')
+})
+
+test('1M pencerede motor özetinden önce 60K pay bırakılır', () => {
+  const u = usage(0)
+  const engine = { window: 1000000, engineAt: 367000 }
+  for (const compactAt of [400000, 600000]) {
+    expect(threshold(u, settings({ compactAt }), engine)).toBe(307000)
+  }
+  expect(threshold(u, settings({ compactAt: 600000 }), { window: 1000000 })).toBe(600000)
+  expect(threshold(u, settings({ compactAt: 150000 }), engine)).toBe(150000)
+})
+
 test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
   const u = usage(0)
   expect(maxThreshold(u)).toBe(600000)

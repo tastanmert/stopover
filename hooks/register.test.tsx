@@ -45,7 +45,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   const u: SessionUsage = { startedAt: 0, rateLimits: [], context: { window: 1000000 } }
   const data = {
     breakdown: undefined as SessionUsage['context']['breakdown'], breakdownCalls: 0, breakdownError: false,
-    id, clock, u, draft: '', cwd: '/work', drop: false, stripContext: false, skipHook: false,
+    id, clock, u, delays: [] as number[], draft: '', cwd: '/work', drop: false, stripContext: false, skipHook: false,
     replaceTranscript: false, toasts: [] as string[], transcript: '/work/main.jsonl',
     source: JSON.stringify({ type: 'user', message: { content: 'keep this' } }), range: [] as (number | undefined)[],
     logReads: 0, disk: new Map<string, string>(), version: 1, corrupt: false, writeError: false, logTries: 0, conflicts: 0,
@@ -136,7 +136,10 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     if (e.text) data.toasts.push(e.text)
     return { value: undefined }
   })
-  on('ui.log', () => ({ value: undefined }))
+  on('ui.log', (_, e) => {
+    if (e.text.startsWith('timer:')) data.delays.push(Number(e.text.slice(6)))
+    return { value: undefined }
+  })
   return data
 }
 
@@ -1716,12 +1719,33 @@ test('Eski transkriptteki otomatik mod yeni ayarı değiştirmez', async ($, on)
 })
 
 const automatic = { options: { mode: 'auto' } }
-const autoPrompt = 'Stopover: bağlam uyarı sınırını geçti, oturum notu alınıyor.'
+const idleOptions = { options: { mode: 'auto', compactAt: 400000, meter: 'always' } }
+const autoPrompt = 'Stopover: bağlam uyarı sınırını geçti. Önce not alınıyor, sonra sohbet özetlenecek.'
+const idlePrompt = 'Stopover: oturum uzun süredir boşta. Önce not alınıyor, sonra sohbet özetlenecek.'
+
+// mock.clock owns the test host's clock.after hook. Observe it from a separate plugin.
+const timerProbe = { name: 'timer-probe', register(on: On) {
+  on('clock.after', ($, e, next) => {
+    $.ui.log('timer:' + e.ms, { to: 'debug' })
+    return next(e)
+  })
+} }
+
+function typeDraft($: Engine) {
+  const prompt = $.prompt as typeof $.prompt & { edit: EngineCall<'prompt.edit'> }
+  return prompt.edit({ text: '', cursor: 0, start: 0, end: 0, inputText: 'd', origin })
+}
+
+function shells($: Engine, running: boolean) {
+  const shell = { id: 'b1', type: 'shell', status: 'running', description: 'test' }
+  return $.classic.Stop({ session_id: id, stop_hook_active: false, background_tasks: running ? [shell] : [] })
+}
 
 for (const language of ['tr', 'en']) {
-  test('Otomatik mod etkin eşikte yalnız not alır / ' + language,
-    { ...withRelay, options: { mode: 'auto', language } }, async ($, on) => {
+  test('Otomatik mod etkin eşikte not alıp özetler / ' + language,
+    { plugins: [...withRelay.plugins, timerProbe], options: { mode: 'auto', language } }, async ($, on) => {
       const d = engine(on, $)
+      const changes = sessionChanges(on)
       d.breakdown = summary
       d.measure(240000)
       await start($)
@@ -1729,18 +1753,26 @@ for (const language of ['tr', 'en']) {
       await d.clock.advance(2999)
       expect(d.prompts).toEqual([])
       await d.clock.advance(1)
-      expect(d.prompts).toEqual([language === 'tr' ? autoPrompt : 'Stopover: past the alert limit, saving a session note.'])
-      expect(d.contexts[0]?.[0]).toContain('Update only this session')
-      await completeCard($, d)
-      expect(d.toasts).toEqual([language === 'tr' ? 'Not kendiliğinden alındı. Sohbet olduğu gibi duruyor.'
-        : 'Note saved automatically. The conversation is unchanged.'])
-      expect(d.records().map(r => [r.kind, r.result])).toEqual([['auto-note', 'started'], ['auto-note', 'saved:note']])
+      expect(d.delays).toEqual([3000])
+      expect(d.prompts).toEqual([language === 'tr' ? autoPrompt : 'Stopover: past the alert limit. Saving a note, then compacting the conversation.'])
+      expect(d.contexts[0]?.[0]).toContain("Update this session's section in the handoff note")
+      expect(changes.at(-1)?.autoNoted).toBe(true)
+      expect(d.range).toEqual([0, d.source.length])
       expect(d.compacts).toEqual([])
+      await completeCard($, d)
+      expect(d.toasts).toEqual([language === 'tr' ? 'Not alındı ve sohbet özetlendi.'
+        : 'Note saved and the conversation compacted.'])
+      expect(d.records().map(r => [r.kind, r.trigger, r.result])).toEqual([
+        ['auto-compact', 'limit', 'started'], ['auto-compact', 'limit', 'compacted:summarizer'],
+      ])
+      expect(changes.at(-1)).toMatchObject({ autoNoted: false, afterCompact: true, cardKey: 'abcd1234' })
+      expect(d.compacts).toHaveLength(1)
+      expect(d.compacts[0]?.instructions).toContain(heading + '\nChanged')
+      expect(d.compacts[0]?.instructions).toContain('keep this')
       expect(d.clears).toEqual([])
-      expect(d.range).toEqual([])
       const status = (await command($, 'stopover')).text
       expect(status).toContain(language === 'tr' ? 'Mod Otomatik' : 'Mode Auto')
-      expect(status).toContain(language === 'tr' ? 'otomatik not alındı' : 'note saved automatically')
+      expect(status).toContain(language === 'tr' ? 'otomatik not + özet' : 'auto note + compact')
     })
 }
 
@@ -1751,7 +1783,11 @@ for (const reset of ['motor özeti', 'Stopover özeti', 'clear', 'yeni oturum', 
     await start($)
     await finish($)
     await d.clock.advance(3000)
+    const result = d.result
+    d.result = { skip: 'busy' }
     await completeCard($, d)
+    d.result = result
+    expect(d.records().at(-1).result).toBe('skipped:compact')
     await $.turn.start({ text: 'devam', turnId: 't1' })
     await finish($)
     await d.clock.advance(4000)
@@ -1760,7 +1796,8 @@ for (const reset of ['motor özeti', 'Stopover özeti', 'clear', 'yeni oturum', 
     if (reset === 'Stopover özeti') {
       await command($, 'stopover-compact')
       await completeCard($, d, 'Özet için güncel')
-      expect(d.compacts).toHaveLength(1)
+      expect(d.compacts).toHaveLength(2)
+      expect(d.records().at(-1)).toMatchObject({ kind: 'manual', result: 'compacted:summarizer' })
     }
     if (reset === 'clear') await $.classic.SessionStart({ source: 'clear', session_id: d.id })
     if (reset === 'yeni oturum') {
@@ -1780,23 +1817,27 @@ for (const reset of ['motor özeti', 'Stopover özeti', 'clear', 'yeni oturum', 
   })
 }
 
-for (const block of ['taslak', 'meşgul', 'eşik altı', 'tur', 'yazma', 'oturum değişti', 'clear']) {
+for (const block of ['taslak', 'meşgul', 'kabuk', 'araç', 'eşik altı', 'tur', 'yazma', 'oturum değişti', 'clear']) {
   test('Beklerken engel çıkarsa otomatik not sonraki turu bekler / ' + block, automatic, async ($, on) => {
     const d = engine(on, $)
     const changes = sessionChanges(on)
     on('prompt.edit', (_, e) => ({ text: e.inputText, cursor: e.inputText.length }))
+    on('classic.Stop', () => ({}))
+    on('tool.call', { tool: 'Bash' }, async () => {
+      await d.clock.sleep(2500)
+      return { result: { stdout: '', stderr: '', interrupted: false } }
+    })
     await start($)
     d.measure(300000)
     await finish($)
     await d.clock.advance(1000)
+    const running = block === 'araç' ? tool($) : undefined
+    if (block === 'kabuk') await shells($, true)
     if (block === 'taslak') d.draft = 'devam'
     if (block === 'meşgul') d.status = 'busy'
     if (block === 'eşik altı') d.measure(249999)
     if (block === 'tur') await $.turn.start({ text: 'devam', turnId: 't1' })
-    if (block === 'yazma') {
-      const prompt = $.prompt as typeof $.prompt & { edit: EngineCall<'prompt.edit'> }
-      await prompt.edit({ text: '', cursor: 0, start: 0, end: 0, inputText: 'd', origin })
-    }
+    if (block === 'yazma') await typeDraft($)
     if (block === 'oturum değişti') d.id = 'other'
     if (block === 'clear') await $.classic.SessionStart({ source: 'clear', session_id: d.id })
     await d.clock.advance(3000)
@@ -1804,6 +1845,8 @@ for (const block of ['taslak', 'meşgul', 'eşik altı', 'tur', 'yazma', 'oturum
     expect(d.toasts).toEqual([])
     expect(d.records()).toEqual([])
     expect(changes.at(-1)?.autoNoted).toBe(false)
+    await running
+    if (block === 'kabuk') await shells($, false)
     d.draft = ''
     d.status = 'idle'
     d.id = id
@@ -1814,25 +1857,37 @@ for (const block of ['taslak', 'meşgul', 'eşik altı', 'tur', 'yazma', 'oturum
   })
 }
 
-test('Son yanıt kartı güncellediyse otomatik mod model turu açmaz', automatic, async ($, on) => {
-  const d = engine(on, $)
-  await start($)
-  d.measure(300000)
-  await command($, 'stopover-note')
-  await completeCard($, d)
-  await d.clock.advance(3000)
-  await $.turn.start({ text: 'devam', turnId: 't1' })
-  d.file += '\nGüncel'
-  await finish($)
-  expect(d.records().map(r => [r.kind, r.result])).toEqual([
-    ['note', 'started'], ['note', 'saved:note'], ['auto-note', 'saved:fresh-card'],
-  ])
-  await $.turn.start({ text: 'devam', turnId: 't1' })
-  await finish($)
-  await d.clock.advance(3000)
-  expect(d.prompts).toEqual(['Stopover: oturum notu alınıyor.'])
-  expect(d.records()).toHaveLength(3)
-})
+for (const outcome of ['özet', 'yedek hatası', 'kart değişti']) {
+  test('Son yanıtın güncel kartı model turu açmadan kullanılır / ' + outcome, automatic, async ($, on) => {
+    const d = engine(on, $)
+    const changes = sessionChanges(on)
+    await start($)
+    d.measure(300000)
+    await command($, 'stopover-note')
+    await completeCard($, d)
+    await d.clock.advance(3000)
+    await $.turn.start({ text: 'devam', turnId: 't1' })
+    d.file += '\nGüncel'
+    await finish($)
+    await d.clock.advance(2999)
+    expect(d.records().map(r => [r.kind, r.result])).toEqual([['note', 'started'], ['note', 'saved:note']])
+    if (outcome === 'yedek hatası') d.corrupt = true
+    if (outcome === 'kart değişti') d.file += '\nBaşka'
+    await d.clock.advance(1)
+    expect(d.prompts).toEqual(['Stopover: oturum notu alınıyor.'])
+    const results = outcome === 'yedek hatası' ? ['started', 'failed:snapshot']
+      : ['started', 'card:reused', outcome === 'özet' ? 'compacted:summarizer' : 'failed:card']
+    expect(d.records().slice(2).map(r => [r.kind, r.trigger, r.result])).toEqual(
+      results.map(r => ['auto-compact', 'limit', r]))
+    expect(changes.at(-1)?.autoNoted).toBe(outcome !== 'özet')
+    expect(d.compacts).toHaveLength(outcome === 'özet' ? 1 : 0)
+    if (outcome === 'özet') {
+      expect(d.compacts[0]?.instructions).toContain(heading + '\nChanged\nGüncel')
+      expect(d.compacts[0]?.instructions).toContain('-manual.md')
+      expect(d.compacts[0]?.instructions).toContain('keep this')
+    }
+  })
+}
 
 test('Reddedilen otomatik gönderim aynı geçişte yinelenmez', automatic, async ($, on) => {
   const d = engine(on, $)
@@ -1844,8 +1899,10 @@ test('Reddedilen otomatik gönderim aynı geçişte yinelenmez', automatic, asyn
   d.drop = false
   await finish($)
   await d.clock.advance(3000)
-  expect(d.records().map(r => [r.kind, r.result])).toEqual([['auto-note', 'started'], ['auto-note', 'failed:card-submit']])
-  expect((await $.prompt.submit({ text: autoPrompt, origin: plugin, wait: false })).drop).toBe('İşlem iptal edildi.')
+  expect(d.records().map(r => [r.kind, r.result])).toEqual([['auto-compact', 'started'], ['auto-compact', 'failed:card-submit']])
+  for (const text of [autoPrompt, idlePrompt, 'Stopover: bağlam uyarı sınırını geçti, oturum notu alınıyor.']) {
+    expect((await $.prompt.submit({ text, origin: plugin, wait: false })).drop).toBe('İşlem iptal edildi.')
+  }
   expect(d.prompts).toEqual([])
 })
 
@@ -1861,12 +1918,15 @@ test('Alt ajan ve yarıda kalan yanıt otomatik not başlatmaz', automatic, asyn
   expect(d.records()).toEqual([])
 })
 
-test('Manuel mod eşik üstünde otomatik not başlatmaz', { options: { mode: 'manual' } }, async ($, on) => {
+test('Manuel mod eşik üstünde ve altında zamanlayıcı kurmaz', { plugins: [timerProbe], options: { mode: 'manual' } }, async ($, on) => {
   const d = engine(on, $)
   await start($)
-  d.measure(300000)
-  await finish($)
-  await d.clock.advance(MINUTE)
+  for (const count of [300000, 200000]) {
+    d.measure(count)
+    await finish($)
+    await d.clock.advance(60 * MINUTE)
+  }
+  expect(d.delays).toEqual([])
   expect(d.prompts).toEqual([])
   expect(d.records()).toEqual([])
 })
@@ -1889,7 +1949,7 @@ test('Panel modu kaydeder ve manuel seçim bekleyen notu iptal eder', async ($, 
   await ui.press({ key: 'manual' })
   expect((await command($, 'stopover')).text).toContain('Mod Manuel')
   expect(writes).toEqual([{ key: 'stopover.mode', value: 'auto' }, { key: 'stopover.mode', value: 'manual' }])
-  expect(d.toasts).toEqual(['Otomatik: bağlam 240K olunca not kendiliğinden alınacak. Özeti Claude Code yapar.',
+  expect(d.toasts).toEqual(['Otomatik: bağlam 240K olunca önce not alınır, Claude boşta kalınca sohbet özetlenir.',
     'Manuel: not yalnız düğmeyle alınır.'])
   await d.clock.advance(3000)
   expect(d.prompts).toEqual([])
@@ -1903,7 +1963,9 @@ test('Panelde yükseltilen sınırın altına düşünce yeni geçişte not alı
   d.measure(300000)
   await finish($)
   await d.clock.advance(3000)
+  d.result = { skip: 'busy' }
   await completeCard($, d)
+  expect(d.records().at(-1).result).toBe('skipped:compact')
   const ui = await $.ui.mount(panel)
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'threshold-400000' })
@@ -1915,4 +1977,172 @@ test('Panelde yükseltilen sınırın altına düşünce yeni geçişte not alı
   await finish($)
   await d.clock.advance(3000)
   expect(d.prompts).toEqual([autoPrompt, autoPrompt])
+})
+
+for (const language of ['tr', 'en']) {
+  test('Eşiğin altındaki oturum 45 dakika boşta kalınca not alıp özetler / ' + language,
+    { plugins: [timerProbe], options: { ...idleOptions.options, language } }, async ($, on) => {
+      const d = engine(on, $)
+      const changes = sessionChanges(on)
+      d.measure(250000)
+      await start($)
+      await finish($)
+      await d.clock.advance(45 * MINUTE - 1)
+      expect(d.delays).toEqual([45 * MINUTE])
+      expect(d.prompts).toEqual([])
+      await d.clock.advance(1)
+      expect(d.prompts).toEqual([language === 'tr' ? idlePrompt
+        : 'Stopover: the session has been idle. Saving a note, then compacting the conversation.'])
+      expect(d.contexts[0]?.[0]).toContain('Measured now: context 250000 tokens, threshold 400000.')
+      expect(changes.at(-1)?.autoNoted).toBe(true)
+      await completeCard($, d)
+      await d.clock.advance(60 * MINUTE)
+      expect(d.delays).toEqual([45 * MINUTE, 0])
+      expect(d.prompts).toHaveLength(1)
+      expect(d.compacts).toHaveLength(1)
+      expect(d.compacts[0]?.instructions).toContain(heading + '\nChanged')
+      expect(d.records().map(r => [r.kind, r.trigger, r.result])).toEqual([
+        ['auto-compact', 'idle', 'started'], ['auto-compact', 'idle', 'compacted:summarizer'],
+      ])
+      expect(changes.at(-1)?.autoNoted).toBe(false)
+    })
+}
+
+for (const action of ['turn.start', 'prompt.edit', 'prompt.submit', 'official', 'clear', 'oturum', 'manuel', '200K altı']) {
+  test('Boşta bekleyen otomatik iş durur / ' + action, idleOptions, async ($, on) => {
+    const d = engine(on, $)
+    config(on)
+    on('prompt.edit', (_, e) => ({ text: e.inputText, cursor: e.inputText.length }))
+    d.measure(250000)
+    await start($)
+    await finish($)
+    await d.clock.advance(44 * MINUTE)
+    if (action === 'turn.start') await $.turn.start({ text: 'devam', turnId: 't2' })
+    if (action === 'prompt.edit') await typeDraft($)
+    if (action === 'prompt.submit') await send($, 'devam')
+    if (action === 'official') await $.session.compact({ trigger: 'auto', messages })
+    if (action === 'clear') await $.classic.SessionStart({ source: 'clear', session_id: id })
+    if (action === 'oturum') {
+      d.id = 'other'
+      await start($)
+    }
+    if (action === 'manuel') {
+      const ui = await $.ui.mount(panel)
+      await ui.press({ key: 'settings' })
+      await ui.press({ key: 'manual' })
+      await ui.press({ key: 'auto' })
+      await ui.unmount()
+    }
+    if (action === '200K altı') d.measure(199999)
+    await d.clock.advance(20 * MINUTE)
+    expect(d.prompts).toEqual(action === 'prompt.submit' ? ['devam'] : [])
+    expect(d.records().map(r => r.kind)).toEqual(action === 'official' ? ['official'] : [])
+    expect(d.compacts).toHaveLength(action === 'official' ? 1 : 0)
+  })
+}
+
+test('Boşta bekleme 200K ile başlar, kesilen ana turda yenilenir ve alt ajanı yok sayar',
+  { ...idleOptions, plugins: [timerProbe] }, async ($, on) => {
+    const d = engine(on, $)
+    await start($)
+    d.measure(150000)
+    await finish($)
+    await d.clock.advance(60 * MINUTE)
+    expect(d.delays).toEqual([])
+    d.measure(200000)
+    await finish($)
+    await d.clock.advance(40 * MINUTE)
+    await $.turn.complete({ answer: '', durationMs: 100, isAborted: true, reason: 'aborted', turnId: 't2' })
+    await d.clock.advance(10 * MINUTE)
+    await finish($, 'yanıt', 'agent')
+    await d.clock.advance(35 * MINUTE - 1)
+    expect(d.delays).toEqual([45 * MINUTE, 45 * MINUTE])
+    expect(d.prompts).toEqual([])
+    await d.clock.advance(1)
+    expect(d.prompts).toEqual([idlePrompt])
+  })
+
+for (const blockedUntil of [45, 50, 55]) {
+  test('Boşta beklerken kabuk için en fazla iki kez beş dakika daha bekler / ' + blockedUntil,
+    { ...idleOptions, plugins: [timerProbe] }, async ($, on) => {
+      const d = engine(on, $)
+      const changes = sessionChanges(on)
+      on('classic.Stop', () => ({}))
+      d.measure(250000)
+      await start($)
+      await finish($)
+      await shells($, true)
+      await d.clock.advance(blockedUntil * MINUTE)
+      expect(changes.at(-1)?.autoNoted).toBe(false)
+      expect(d.toasts).toEqual([])
+      expect(d.records()).toEqual([])
+      expect(d.delays).toEqual(blockedUntil === 45 ? [45 * MINUTE, 5 * MINUTE] : [45 * MINUTE, 5 * MINUTE, 5 * MINUTE])
+      await shells($, false)
+      await d.clock.advance(5 * MINUTE - 1)
+      expect(d.prompts).toEqual([])
+      await d.clock.advance(1)
+      expect(d.prompts).toEqual(blockedUntil === 55 ? [] : [idlePrompt])
+    })
+}
+
+test('Kullanıcı yüzünden atlanan otomatik iş sonraki yanıtta yeniden denenir', automatic, async ($, on) => {
+  const d = engine(on, $)
+  const changes = sessionChanges(on)
+  on('prompt.edit', (_, e) => ({ text: e.inputText, cursor: e.inputText.length }))
+  await start($)
+  d.measure(300000)
+  await finish($)
+  await d.clock.advance(3000)
+  await $.turn.start({ text: autoPrompt, turnId: 't1' })
+  await typeDraft($)
+  expect(d.records().map(r => r.result)).toEqual(['started', 'skipped:edit'])
+  expect(changes.at(-1)?.autoNoted).toBe(false)
+  // The cancelled card turn ends first, then the user's own answer arrives.
+  await finish($)
+  d.draft = ''
+  await finish($)
+  await d.clock.advance(3000)
+  expect(d.prompts).toEqual([autoPrompt, autoPrompt])
+})
+
+test('Otomatik kart turunda yazı girilince özet iptal edilir', automatic, async ($, on) => {
+  const d = engine(on, $)
+  on('prompt.edit', (_, e) => ({ text: e.inputText, cursor: e.inputText.length }))
+  await start($)
+  d.measure(300000)
+  await finish($)
+  await d.clock.advance(3000)
+  await $.turn.start({ text: autoPrompt, turnId: 't1' })
+  await typeDraft($)
+  d.file = heading + '\nGüncel'
+  await finish($, verified())
+  await d.clock.advance(60 * MINUTE)
+  expect(d.records().map(r => [r.kind, r.result])).toEqual([['auto-compact', 'started'], ['auto-compact', 'skipped:edit']])
+  expect(d.compacts).toEqual([])
+})
+
+test('Otomatik özet masaüstü kuyruğunda kart ve yedekle bir kez çalışır', automatic, async ($, on) => {
+  const d = engine(on, $)
+  let mark = ''
+  on('command.run', { command: 'compact' }, (_, e) => {
+    mark = e.args
+    return {}
+  })
+  d.onCompact = async () => { throw Error('compaction here runs inside a turn') }
+  d.measure(300000)
+  await start($)
+  await finish($)
+  await d.clock.advance(3000)
+  await completeCard($, d)
+  expect(mark).toContain('stopover-')
+  const input = { trigger: 'manual' as const, messages, instructions: mark }
+  expect(await $.session.compact(input)).toEqual(d.result)
+  expect((await $.session.compact(input)).skip).toBeDefined()
+  expect(d.compacts).toHaveLength(1)
+  expect(d.compacts[0]?.instructions).toContain(heading + '\nChanged')
+  expect(d.compacts[0]?.instructions).toContain('keep this')
+  expect(d.records().map(r => [r.kind, r.trigger, r.result])).toEqual([
+    ['auto-compact', 'limit', 'started'], ['auto-compact', 'limit', 'compacted:summarizer'],
+  ])
+  expect(d.toasts).toEqual(['Not alındı ve sohbet özetlendi.'])
 })

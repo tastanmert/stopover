@@ -3,16 +3,19 @@ import type { Timer } from 'claude-code'
 import type { Language } from './i18n'
 import type { CardWindow, EngineLimits, Settings } from './logic'
 
+type AutoTrigger = 'limit' | 'idle'
 export type Job = {
   id: string
   generation: number
   kind: 'manual' | 'handoff' | 'note'
   focus?: string
+  auto?: { trigger: AutoTrigger; turnId?: string }
 }
 export type Capture = { path: string; transcript: string; text: string }
 export type Attempt = {
   id: string
-  kind: Job['kind'] | 'official' | 'auto-note'
+  kind: Job['kind'] | 'official' | 'auto-compact'
+  trigger?: AutoTrigger
   tokensBefore?: number
   started?: Promise<void>
   capture?: Capture
@@ -46,6 +49,7 @@ export type Stopover = {
   recent?: { expiresAt: number; rows: Promise<string> }
   tools: number
   autoTimer?: Timer
+  idleTimer?: Timer
   handoff?: { attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
   preparing?: Attempt
   card?: Card

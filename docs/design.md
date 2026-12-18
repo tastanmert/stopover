@@ -1,6 +1,6 @@
-# Stopover 1.2.0 design
+# Stopover 1.3.0 design
 
-Stopover saves a session note on request or, in Auto mode, at the alert limit. Claude Code handles idle compaction. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
+Stopover saves a session note on request. Auto mode saves a note and requests compaction at the alert limit or after a long idle period. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
 
 ## Principles
 
@@ -15,7 +15,7 @@ Stopover saves a session note on request or, in Auto mode, at the alert limit. C
 | Key | Type | Default | Behavior |
 |---|---|---|---|
 | `meter` | string `threshold` \| `always` | `threshold` | Controls whether to show the plain context row. |
-| `mode` | string `manual` \| `auto` | `manual` | Only `auto` enables automatic notes. Unknown values fall back to `manual`. |
+| `mode` | string `manual` \| `auto` | `manual` | Only `auto` schedules notes followed by compaction. Unknown values fall back to `manual`. |
 | `compactAt` | number | 250000 | The value must be a positive safe integer. If the engine passes a string, `settings()` converts it to a number only if it consists entirely of digits. Stopover computes the effective threshold using the rules below. |
 | `handoffFile` | string | empty | An absolute path or a home-relative path starting with `~`. Stopover expands `~` using `HOME`, then `USERPROFILE` if `HOME` is unset. If the path is empty or invalid, including `~user/`, Stopover creates `~/.claude/stopover/notes/<proje>-<hash>.md`. It replaces characters matching `[^A-Za-z0-9._-]` in the project name with `-` and uses `root` for an empty name. A short hash of the full working directory distinguishes projects with the same name. |
 | `language` | string `auto` \| `en` \| `tr` | `auto` | In `auto`, Stopover uses `tr` if the `language` field in `~/.claude/settings.json` is `tr`, `tr-TR`, `turkish`, or `türkçe`, ignoring case. It uses `en` if it cannot read the setting or the setting specifies another language. |
@@ -48,13 +48,18 @@ Stopover finds the `compactAt` and `mode` rows by key and provider in `$.config.
 
 The card key, post-compaction flag, `autoNoted` and pending reminder persist in the transcript. Older transcripts default to `autoNoted: false`. A legacy session mode cannot override the plugin setting.
 
-### Automatic notes
+### Automatic notes and compaction
 
-After a main-agent answer, Stopover checks the effective threshold. It skips aborted turns, card turns and ongoing Stopover work. In Auto mode at or above the threshold, a card updated during that answer counts as the note. Stopover sets `autoNoted` and records `saved:fresh-card` without starting a model turn.
+Each main-agent `turn.complete` cancels the previous wait. Stopover skips its own card turns and interrupted cards. In Auto mode, with no job running, it chooses one timer based on the current token count.
 
-Otherwise a three-second timer waits for Claude to become idle. Typing or starting another turn cancels it. The callback checks the session ID and generation, mode, current usage, pending work, tools and draft. A blocked callback leaves the next answer eligible. Once eligible, Stopover sets `autoNoted` before launching a `note` job without a user gesture. It never requests compaction or runs `/clear` in this path.
+- At or above the effective limit, only an uninterrupted answer with `autoNoted: false` starts `autoTimer`. It waits three seconds (`trigger: limit`). If blocked, it leaves the next answer eligible.
+- Below the limit, any turn ending with at least `IDLE_MIN` (200,000 tokens) starts `idleTimer` for `IDLE_NOTE_DELAY` (45 minutes, `trigger: idle`). This leaves time for the note while a one-hour cache is still warm. If blocked, Stopover checks again at five-minute intervals, at most twice.
 
-Both paths log kind `auto-note`. A verified card logs `saved:note`. A refused submission logs `failed:card-submit` and keeps the flag set to prevent retries. The flag resets below the limit, on successful engine or Stopover compaction, on `/clear` and in a new session.
+Typing, a human prompt submission or a new main turn cancels the wait. So do a work reset, `/clear`, a session change, switching to Manual and successful engine compaction. If the computer sleeps and Claude Code compacts first, `official()` handles it. A `precompute` event alone leaves the timer running.
+
+The callback checks the session ID and generation, Auto mode and current usage against the applicable minimum. It requires an idle session, an empty prompt box and no active job, tool or background shell. When these checks pass, Stopover sets `autoNoted` and launches the same `manual` job as Compact & continue, without a consent string. A failed attempt still counts for that crossing. An attempt the user stops by typing or sending a message does not. The flag resets below the limit, on successful compaction, on `/clear` and in a new session.
+
+Both timers log `kind: auto-compact` and include `trigger` on every event. After `started`, Stopover saves the snapshot. If the triggering answer updated the session's section in the same file, Stopover logs `card:reused` and skips the model turn regardless of cache temperature. Otherwise it requests and verifies a card. Both paths recheck the block and snapshot before compaction and use the same desktop queue. Success logs `compacted:summarizer`. Neither path runs `/clear`.
 
 ### 2. Commands
 
@@ -82,7 +87,8 @@ Stopover submits the card prompt with `$.prompt.submit({ text, consent })`. The 
 | Action | English | Turkish |
 |---|---|---|
 | Just save a note | `Stopover: saving a session note.` | `Stopover: oturum notu alınıyor.` |
-| Auto | `Stopover: past the alert limit, saving a session note.` | `Stopover: bağlam uyarı sınırını geçti, oturum notu alınıyor.` |
+| Auto at the limit | `Stopover: past the alert limit. Saving a note, then compacting the conversation.` | `Stopover: bağlam uyarı sınırını geçti. Önce not alınıyor, sonra sohbet özetlenecek.` |
+| Auto after inactivity | `Stopover: the session has been idle. Saving a note, then compacting the conversation.` | `Stopover: oturum uzun süredir boşta. Önce not alınıyor, sonra sohbet özetlenecek.` |
 | Compact & continue | `Stopover: saving a note first, then compacting.` | `Stopover: önce not alınıyor, sonra sohbet özetlenecek.` |
 | Start fresh | `Stopover: saving a note first, then starting a fresh session.` | `Stopover: önce not alınıyor, sonra yeni oturum açılacak.` |
 
@@ -119,11 +125,11 @@ The snapshot uses the last 4 MiB of the transcript and fits in 24,000 characters
 
 For `auto` and unmarked `manual` events, Stopover reads the transcript and prepares a snapshot in memory. It then passes the event unchanged to `next(e)`. Only after successful compaction does it write the snapshot to `~/.claude/stopover/snapshots/<session>/<zaman>.md` and add this hidden reminder to the next user message. "This session was compacted. Snapshot: `<path>`. Handoff note: `<path>`. Full transcript: `<path>`. Read them before guessing a missing detail." Stopover passes `precompute` straight to `next(e)`.
 
-When the engine compacts during a card turn in the same session, Stopover keeps the card and verifies the answer as usual. Handoff continues to `/clear`. Just save a note still logs `saved:note`. Compact & continue skips the snapshot recheck and logs `saved:engine-compacted` once the card passes verification. If the card already passed and the summary is pending or queued, Stopover cancels the pending work and reports the same outcome. Late callbacks cannot log a second outcome.
+When the engine compacts during a card turn in the same session, Stopover keeps the card and verifies the answer as usual. Handoff continues to `/clear`. Just save a note still logs `saved:note`. Compact & continue and Auto skip the snapshot recheck and log `saved:engine-compacted` once the card passes verification. If the card already passed and the summary is pending or queued, Stopover cancels the pending work and reports the same outcome. Late callbacks cannot log a second outcome.
 
 ### 6. Audit log
 
-`~/.claude/stopover/log.jsonl` keeps the last 2,000 events. Each line has `at`, `session`, `kind`, `result`, `tokensBefore` and `tokensAfter`. Unknown counts are null. Each user action logs `started` before its snapshot or prompt. Both history views hide those entries and still recognize older automatic compactions.
+`~/.claude/stopover/log.jsonl` keeps the last 2,000 events. Each line has `at`, `session`, `kind`, `result`, `tokensBefore` and `tokensAfter`. Automatic attempts also include `trigger`. Unknown counts are null. Each attempt logs `started` before its snapshot or prompt. Both history views hide those entries and still recognize older automatic compactions and `auto-note` saves.
 
 Each attempt ends with a success, a `failed:*` error or a `skipped:*` reason. A new user turn logs `skipped:user-turn`, typing logs `skipped:edit` and a session reset logs `skipped:session-changed`. A pending handoff survives the reset caused by `/clear` so only the binding event records `cleared`. If no start event arrives within two minutes of the first clear attempt, Stopover logs `skipped:handoff-not-cleared`. See [the result codes](stopover-spec.md) for other outcomes.
 
