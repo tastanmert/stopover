@@ -1,4 +1,4 @@
-# Stopover 1.1.0
+# Stopover 1.1.1
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -153,6 +153,10 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.1.1
+
+- The settings panel puts the limit presets and Save note only on one row. Narrow views keep two rows.
 
 ## 1.1.0
 

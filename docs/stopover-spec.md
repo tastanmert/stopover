@@ -1,4 +1,4 @@
-# Stopover 1.1.0
+# Stopover 1.1.1
 
 ## User actions
 

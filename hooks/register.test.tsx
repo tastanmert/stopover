@@ -485,14 +485,14 @@ for (const maxRows of [1, 2, 3, 4]) {
     const ui = await $.ui.mount({ ...site, props: { ...site.props, maxRows } })
     await ui.press({ key: 'settings' })
     expect(!!await ui.find({ key: 'threshold-600000' })).toBe(maxRows >= 2)
-    expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 3)
+    expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 2)
     const text = await shown(ui)
     for (const result of [' özetlendi ', 'card:inline', 'unknown-code']) expect(text).not.toContain(result)
     const time = new Date('2026-12-17T01:30:00Z').toTimeString().slice(0, 5)
     for (const result of ['yeni oturuma geçildi', 'otomatik özet', 'Claude Code özetledi']) {
-      expect(text.includes(time + ' ' + result + ' 288K → 44K')).toBe(maxRows >= 4)
+      expect(text.includes(time + ' ' + result + ' 288K → 44K')).toBe(maxRows >= 3)
     }
-    expect(text.includes('Son: ' + time + ' yeni oturuma geçildi')).toBe(maxRows >= 4)
+    expect(text.includes('Son: ' + time + ' yeni oturuma geçildi')).toBe(maxRows >= 3)
     const details = (await command($, 'stopover')).text
     expect(details).toContain('Claude Code özetledi 288K → 44K')
     expect(details).toContain('card:inline')

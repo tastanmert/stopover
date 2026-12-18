@@ -883,9 +883,12 @@ export const register: Register = (on, options) => {
     const { Box, Text, Button } = $.ui.resolve(e)
     const generation = app.generation
     const rows = panel ? e.props.maxRows - 1 : 0
+    // Narrow hosts put the limit presets and Save note only on separate rows.
+    const narrow = e.surface === 'mobile' || e.surface === 'vscode' || (e.surface === 'terminal' && e.props.bodyColumns < 64)
+    const settingRows = narrow ? 2 : 1
     const limit = maxThreshold(u, engine)
     const status = plain ? 'Stopover · ' + m.text : m.text
-    const recent = rows >= 3 ? await recentHistory($, app, now) : ''
+    const recent = rows > settingRows ? await recentHistory($, app, now) : ''
     const choose = async (action: 'compact' | 'handoff' | 'note' | 'dismiss' | 'settings' | number) => {
       if (await $.session.id() !== id || generation !== app.generation || busy(app)) return
       try {
@@ -909,6 +912,8 @@ export const register: Register = (on, options) => {
         <Button key={'threshold-' + n} label={tokens(n)} dimColor={n > limit}
           variant={app.config.compactAt === n ? 'primary' : 'secondary'} onPress={() => choose(n)} />),
     ] : null
+    const note = e.props.isWorking ? null
+      : <Box flexShrink={0}><Button key="note" label={t.note} variant="secondary" onPress={() => choose('note')} /></Box>
     return <Box flexDirection="column">
       <Box flexDirection="row" flexWrap="nowrap" gap={1}>
         <Box flexGrow={1} flexShrink={1} minWidth={0}>
@@ -921,10 +926,11 @@ export const register: Register = (on, options) => {
           <Button key="settings" label={t.settings} variant="secondary" onPress={() => choose('settings')} />
         </Box>
       </Box>
-      {thresholds ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>{thresholds}</Box> : null}
-      {rows >= 2 && !e.props.isWorking ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>
-        <Button key="note" label={t.note} variant="secondary" onPress={() => choose('note')} />
+      {thresholds ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+        <Box flexDirection="row" flexWrap="nowrap" flexGrow={1} flexShrink={1} minWidth={0} gap={1}>{thresholds}</Box>
+        {!narrow && note ? note : null}
       </Box> : null}
+      {narrow && rows >= 2 && note ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>{note}</Box> : null}
       {recent ? <Text wrap="truncate-end" dimColor>{t.recent + recent}</Text> : null}
     </Box>
   }).catch(($, e, next) => { debug($, 'band', next.error.message); return next(e) })
