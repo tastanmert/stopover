@@ -70,8 +70,9 @@ export function threshold(u: SessionUsage, s: Settings, engine?: EngineLimits) {
 export function meter(u: SessionUsage, s: Settings, language: Language, engine?: EngineLimits) {
   const n = u.context.tokens
   const limit = threshold(u, s, engine)
+  const value = (n === undefined ? '?' : tokens(n)) + ' / ' + tokens(limit)
   const text = messages[language].context(n === undefined ? '?' : tokens(n), tokens(limit))
-  return { text, row: n !== undefined && n >= limit ? text : null }
+  return { text, value, row: n !== undefined && n >= limit ? text : null }
 }
 
 export const SUMMARY = `Preserve, in this order:

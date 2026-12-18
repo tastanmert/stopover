@@ -1,4 +1,4 @@
-# Stopover 1.1.1
+# Stopover 1.1.2
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -153,6 +153,10 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.1.2
+
+- Context, Limit and Recent share one label column, so their values line up. Buttons stay on the right.
 
 ## 1.1.1
 

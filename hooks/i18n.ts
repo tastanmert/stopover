@@ -20,7 +20,7 @@ export const messages = {
   tr: {
     context: (n: string, limit: string) => 'Bağlam ' + n + ' / ' + limit,
     compact: 'Kaydet ve özetle', handoff: 'Kaydet, yeni oturum', dismiss: 'Gizle',
-    settings: 'Ayarlar', limitLabel: 'Sınır:',
+    settings: 'Ayarlar', contextLabel: 'Bağlam', limitLabel: 'Sınır',
     maxThreshold: (n: string) => 'Bu modelde sınır en fazla ' + n,
     thresholdSaved: (n: string) => 'Sınır ' + n + ' yapıldı (tüm oturumlar)',
     note: 'Sadece notu kaydet', writing: 'Stopover: oturum notunu kaydediyorum.',
@@ -37,7 +37,7 @@ export const messages = {
     clearFailed: 'Oturum temizlenemedi. /clear yaz.',
     busy: 'Oturum meşgul.', background: 'Arka planda komut çalışıyor.',
     draft: 'Gönderilmemiş bir taslak var.',
-    file: 'Not dosyası', history: 'Son kayıtlar', recent: 'Son: ', focus: '[neyi korusun]',
+    file: 'Not dosyası', history: 'Son kayıtlar', recent: 'Son', focus: '[neyi korusun]',
     event: activity({
       note: 'not kaydedildi', official: 'Claude Code özetledi', auto: 'otomatik özet', compacted: 'özetlendi',
       cleared: 'yeni oturuma geçildi', skipped: 'işlem atlandı', failed: 'yapılamadı', noteFailed: 'not kaydedilemedi',
@@ -52,7 +52,7 @@ export const messages = {
   en: {
     context: (n: string, limit: string) => 'Context ' + n + ' / ' + limit,
     compact: 'Save and compact', handoff: 'Save, new session', dismiss: 'Hide',
-    settings: 'Settings', limitLabel: 'Limit:',
+    settings: 'Settings', contextLabel: 'Context', limitLabel: 'Limit',
     maxThreshold: (n: string) => 'This model allows up to ' + n,
     thresholdSaved: (n: string) => 'Limit set to ' + n + ' (all sessions)',
     note: 'Save note only', writing: 'Stopover: saving the session note.',
@@ -69,7 +69,7 @@ export const messages = {
     clearFailed: 'Could not clear the session. Run /clear.',
     busy: 'Session busy.', background: 'A background command is running.',
     draft: 'You have an unsent draft.',
-    file: 'Note', history: 'Recent activity', recent: 'Recent: ', focus: '[focus]',
+    file: 'Note', history: 'Recent activity', recent: 'Recent', focus: '[focus]',
     event: activity({
       note: 'note saved', official: 'Claude Code compacted', auto: 'auto compact', compacted: 'compacted',
       cleared: 'new session started', skipped: 'skipped', failed: 'failed', noteFailed: 'note failed',

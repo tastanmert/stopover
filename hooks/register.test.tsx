@@ -446,7 +446,7 @@ test('Always eşik altında bağlamı ve yalnız Ayarlar düğmesini gösterir',
   d.measure(45000)
   await d.clock.advance(2 * MINUTE)
   const ui = await $.ui.mount(site)
-  expect(await shown(ui)).toBe('Stopover · Bağlam 45K / 240K')
+  expect(await shown(ui)).toBe('Bağlam 45K / 240K')
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
   await ui.unmount()
 })
@@ -459,7 +459,7 @@ for (const surface of ['desktop', 'terminal', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...panel, surface })
     expect((await ui.find({ key: 'settings' }))?.text).toBe('Ayarlar')
     await ui.press({ key: 'settings' })
-    expect((await ui.find({ type: 'Text', text: 'Sınır:' }))?.props.dimColor).toBe(true)
+    expect((await ui.find({ type: 'Text', text: 'Sınır' }))?.props.dimColor).toBe(true)
     for (const text of ['150K', '250K', '400K', '600K', 'Sadece notu kaydet']) {
       expect(await ui.find({ type: 'Button', text })).toBeDefined()
     }
@@ -492,7 +492,7 @@ for (const maxRows of [1, 2, 3, 4]) {
     for (const result of ['yeni oturuma geçildi', 'otomatik özet', 'Claude Code özetledi']) {
       expect(text.includes(time + ' ' + result + ' 288K → 44K')).toBe(maxRows >= 3)
     }
-    expect(text.includes('Son: ' + time + ' yeni oturuma geçildi')).toBe(maxRows >= 3)
+    expect(text.includes('Son ' + time + ' yeni oturuma geçildi')).toBe(maxRows >= 3)
     const details = (await command($, 'stopover')).text
     expect(details).toContain('Claude Code özetledi 288K → 44K')
     expect(details).toContain('card:inline')
@@ -511,7 +511,7 @@ for (const surface of ['mobile', 'vscode', 'terminal'] as const) {
     for (const maxRows of [2, 3, 4, 5]) {
       await ui.redraw({ ...props, maxRows })
       expect(await ui.find({ key: 'threshold-600000' })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: 'Sınır:' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: 'Sınır' })).toBeDefined()
       expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 3)
       expect((await shown(ui)).includes('not kaydedildi')).toBe(maxRows >= 4)
     }
@@ -798,7 +798,7 @@ test('Always eşik üstünde düğmeleri, vazgeçince sade satırı gösterir', 
     expect((await ui.find({ type: 'Button', key }))?.text).toBe(label)
   }
   await ui.press({ key: 'dismiss' })
-  expect(await shown(ui)).toBe('Stopover · Context 270K / 250K')
+  expect(await shown(ui)).toBe('Context 270K / 250K')
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
   await ui.unmount()
 })

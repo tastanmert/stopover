@@ -1,4 +1,4 @@
-# Stopover 1.1.1 design
+# Stopover 1.1.2 design
 
 Stopover saves a session note on request. Claude Code handles idle compaction. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
 

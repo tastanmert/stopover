@@ -887,7 +887,9 @@ export const register: Register = (on, options) => {
     const narrow = e.surface === 'mobile' || e.surface === 'vscode' || (e.surface === 'terminal' && e.props.bodyColumns < 64)
     const settingRows = narrow ? 2 : 1
     const limit = maxThreshold(u, engine)
-    const status = plain ? 'Stopover · ' + m.text : m.text
+    // One label column keeps Bağlam, Sınır and Son lined up; actions stay on the right.
+    const labelWidth = Math.max(...[t.contextLabel, t.limitLabel, t.recent].map(s => s.length)) + 1
+    const label = (text: string) => <Box width={labelWidth} flexShrink={0}><Text dimColor>{text}</Text></Box>
     const recent = rows > settingRows ? await recentHistory($, app, now) : ''
     const choose = async (action: 'compact' | 'handoff' | 'note' | 'dismiss' | 'settings' | number) => {
       if (await $.session.id() !== id || generation !== app.generation || busy(app)) return
@@ -907,7 +909,6 @@ export const register: Register = (on, options) => {
       }
     }
     const thresholds = rows >= 1 ? [
-      <Text key="limit-label" dimColor>{t.limitLabel}</Text>,
       ...[150000, 250000, 400000, 600000].map(n =>
         <Button key={'threshold-' + n} label={tokens(n)} dimColor={n > limit}
           variant={app.config.compactAt === n ? 'primary' : 'secondary'} onPress={() => choose(n)} />),
@@ -915,9 +916,10 @@ export const register: Register = (on, options) => {
     const note = e.props.isWorking ? null
       : <Box flexShrink={0}><Button key="note" label={t.note} variant="secondary" onPress={() => choose('note')} /></Box>
     return <Box flexDirection="column">
-      <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+      <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap={1}>
+        {label(t.contextLabel)}
         <Box flexGrow={1} flexShrink={1} minWidth={0}>
-          <Text wrap="truncate-end" dimColor={plain}>{status}</Text>
+          <Text wrap="truncate-end" dimColor={plain}>{m.value}</Text>
         </Box>
         <Box flexDirection="row" flexWrap="nowrap" flexShrink={0} gap={1}>
           {!plain && !e.props.isWorking ? <Button key="compact" label={t.compact} variant="secondary" onPress={() => choose('compact')} /> : null}
@@ -926,12 +928,18 @@ export const register: Register = (on, options) => {
           <Button key="settings" label={t.settings} variant="secondary" onPress={() => choose('settings')} />
         </Box>
       </Box>
-      {thresholds ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>
+      {thresholds ? <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap={1}>
+        {label(t.limitLabel)}
         <Box flexDirection="row" flexWrap="nowrap" flexGrow={1} flexShrink={1} minWidth={0} gap={1}>{thresholds}</Box>
         {!narrow && note ? note : null}
       </Box> : null}
-      {narrow && rows >= 2 && note ? <Box flexDirection="row" flexWrap="nowrap" gap={1}>{note}</Box> : null}
-      {recent ? <Text wrap="truncate-end" dimColor>{t.recent + recent}</Text> : null}
+      {narrow && rows >= 2 && note ? <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap={1}>
+        <Box width={labelWidth} flexShrink={0} />{note}
+      </Box> : null}
+      {recent ? <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap={1}>
+        {label(t.recent)}
+        <Box flexGrow={1} flexShrink={1} minWidth={0}><Text wrap="truncate-end" dimColor>{recent}</Text></Box>
+      </Box> : null}
     </Box>
   }).catch(($, e, next) => { debug($, 'band', next.error.message); return next(e) })
 }
