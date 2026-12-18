@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
-import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, ownedCardKey, gateAt, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
-  parseSnapshot, planAt, recheckCard, settings, snapshotMarkdown, threshold } from './logic'
+import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, ownedCardKey, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
+  parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold } from './logic'
 
 const usage = (tokens: number, minutes = 60): SessionUsage => ({
   startedAt: 0, rateLimits: [], context: { tokens, window: 1000000 },
@@ -10,11 +10,10 @@ const usage = (tokens: number, minutes = 60): SessionUsage => ({
 
 const defaults = settings({})
 
-test('Eski oturumlar duraklatılmadan yüklenir', () => {
-  const legacy = { ...initial, mode: 'auto' as const, automatic: 1 }
-  delete legacy.paused
-  expect(checked(legacy)).toEqual({ ...legacy, paused: false })
-  expect(checked({ ...legacy, paused: true }).paused).toBe(true)
+test('Eski ayarlar ve oturum alanları yok sayılır', () => {
+  const legacy = { ...initial, cardKey: 'abcd1234', mode: 'auto', automatic: 1, paused: true, gateDisabled: true, idleSince: 100 }
+  expect(settings({ mode: 'auto' })).toEqual(defaults)
+  expect(checked(legacy)).toEqual({ ...initial, cardKey: 'abcd1234' })
 })
 
 test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
@@ -25,10 +24,10 @@ test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
 })
 
 test('Ayar varsayılanları ve dil seçimi', () => {
-  expect(defaults).toEqual({ mode: 'manual', meter: 'threshold', compactAt: 250000, language: 'auto', handoffFile: '' })
-  const config = { mode: 'auto', meter: 'always', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
+  expect(defaults).toEqual({ meter: 'threshold', compactAt: 250000, language: 'auto', handoffFile: '' })
+  const config = { meter: 'always', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
   expect(settings(config)).toEqual(config)
-  expect(settings({ mode: 'off', compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual(defaults)
+  expect(settings({ compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual(defaults)
   for (const v of ['tr', 'TR', 'Turkish', 'TURKISH', 'TÜRKÇE', ' Türkçe ']) expect(detectLanguage(v)).toBe('tr')
   for (const v of ['en', 'unknown', null, 1]) expect(detectLanguage(v)).toBe('en')
 })
@@ -38,7 +37,7 @@ test('Bilinmeyen meter ayarı threshold olur', () => {
 })
 
 test('Not yolu mutlak olmalı veya ev dizininden başlamalı', () => {
-  for (const handoffFile of ['~', '~/notes/x.md', '~\\notes\\x.md', 'C:\\Users\\a\\note.md', 'C:/Users/a/note.md', '\\\\server\\share\\n.md']) {
+  for (const handoffFile of ['~', '~/notes/x.md', '~\\notes\\x.md', 'C:\\Users\\a\\note.md', 'C:/home/test/note.md', '\\\\server\\share\\n.md']) {
     expect(settings({ handoffFile }).handoffFile).toBe(handoffFile)
   }
   for (const handoffFile of ['~user/x.md', 'notes/x.md', '', '  ', 42, null]) {
@@ -61,54 +60,22 @@ test('Pencere sıfırsa veya yoksa yapılandırılan eşik geçerli', () => {
   for (const missing of [false, true]) {
     if (missing) Reflect.deleteProperty(u.context, 'window')
     expect(threshold(u, config)).toBe(125000)
-    expect(gateAt(u, config)).toBe(175000)
-    expect(meter(u, 0, config, 'tr').row).toContain('/ 125K')
+    expect(meter(u, config, 'tr').row).toContain('/ 125K')
   }
 })
 
-test('Motor özetinden önce kart için 60K, kapı için 40K kalır', () => {
+test('Motor özetinden önce kart için 60K kalır', () => {
   const u = usage(200000)
   const engine = { window: 400000, engineAt: 260000 }
   expect(threshold(u, defaults, engine)).toBe(200000)
-  expect(gateAt(u, defaults, engine)).toBe(220000)
-  expect(planAt(u, 0, defaults, 0, false, engine)).toBe(50 * MINUTE)
-  expect(meter(u, 0, defaults, 'tr', engine).row).toContain('/ 200K')
+  expect(meter(u, defaults, 'tr', engine).row).toContain('/ 200K')
 })
 
-test('Motor özeti biliniyorsa kapı pencere ve eşik oranlarını kullanmaz', () => {
-  const u = usage(600000)
-  const large = { window: 1_000_000, engineAt: 967_000 }
-  const small = { window: 400_000, engineAt: 367_000 }
-  const config = settings({ compactAt: 600000 })
-  expect(threshold(u, config, large)).toBe(600000)
-  expect(gateAt(u, config, large)).toBe(927000)
-  expect(threshold(u, defaults, small)).toBe(240000)
-  expect(gateAt(u, defaults, small)).toBe(327000)
-})
-
-test('Etkin eşik, soğuk önbellek ve iki TTL', () => {
-  const row = (n: number, left: number) => meter(usage(n, left), 0, defaults, 'tr').row
-  expect(row(149999, 0)).toBeNull()
-  expect(row(150000, 0)).toContain('~20 kat')
-  expect(row(249999, 12)).toBeNull()
-  expect(row(312000, 7)).toBe('Bağlam 312K / 250K')
-  const u = usage(300000, 5)
-  u.context.window = 200000
-  expect(threshold(u, defaults)).toBe(120000)
-  u.promptCache!.ttl = '5m'
-  expect(meter(u, 5 * MINUTE, defaults, 'tr').row).toBe('önbellek soğudu, sonraki mesaj ~12 kat pahalı')
-})
-
-test('İki dakika boşta kalma ve sıcak önbellek', () => {
-  const u = usage(250000)
-  expect(planAt(u, 0, defaults, 0)).toBe(50 * MINUTE)
-  expect(planAt(u, 0, defaults, 49 * MINUTE)).toBe(51 * MINUTE)
-  expect(planAt(u, 0, defaults, 58 * MINUTE)).toBeNull()
-  expect(planAt(u, 60 * MINUTE, defaults, 0)).toBeNull()
-  u.promptCache!.ttl = '5m'
-  expect(planAt(u, 0, defaults, 0)).toBe(2 * MINUTE)
-  u.context.tokens = 249999
-  expect(planAt(u, 0, defaults, 0)).toBeNull()
+test('Şerit yalnız etkin eşiğe bağlıdır', () => {
+  for (const left of [0, 12]) {
+    expect(meter(usage(249999, left), defaults, 'tr').row).toBeNull()
+    expect(meter(usage(312000, left), defaults, 'tr').row).toBe('Bağlam 312K / 250K')
+  }
 })
 
 test('Kart başlığı yalnız bir kez geçmeli ve içeriği değişmeli', () => {

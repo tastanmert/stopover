@@ -3,8 +3,7 @@ import type { StopoverRelay } from '../types'
 
 export const register: Register = on => {
   let prompt: Parameters<StopoverRelay['armPrompt']>[0] | undefined
-  let compact: Parameters<StopoverRelay['armCompact']>[0] | undefined
-  const status = { injected: false, direct: false }
+  const status = { injected: false }
   let promptVersion = 0
 
   on('engine.create', async (_, e, next) => {
@@ -17,14 +16,10 @@ export const register: Register = on => {
           promptVersion++
           status.injected = false
         },
-        async armCompact(input) {
-          compact = input
-          status.direct = false
-        },
         async disarm() {
-          prompt = compact = undefined
+          prompt = undefined
           promptVersion++
-          status.injected = status.direct = false
+          status.injected = false
         },
         async status() { return { ...status } },
       },
@@ -39,20 +34,5 @@ export const register: Register = on => {
     const result = await next({ ...e, context: [...(e.context ?? []), context] })
     if (version === promptVersion) status.injected = result.context?.includes(context) === true
     return result
-  })
-
-  on('session.compact', (_, e, next) => {
-    if (!compact || e.agentId !== undefined || e.trigger !== 'plugin' || e.instructions !== compact.instructions) return next(e)
-    const request = compact
-    compact = undefined
-    try {
-      const { messagesText, tokensBefore } = request
-      if (!messagesText.trim()) throw Error('Empty compact message')
-      const messages = [{ role: 'user' as const, text: messagesText, toolUses: [] }]
-      status.direct = true
-      return { messages, tokensBefore }
-    } catch {
-      return next(e)
-    }
   })
 }

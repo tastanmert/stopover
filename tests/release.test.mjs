@@ -10,7 +10,7 @@ test('version matches across README, manifests and marketplace', () => {
   const relay = JSON.parse(read('relay/.claude-plugin/plugin.json'))
   const readme = read('README.md')
   assert.equal(name, 'stopover')
-  assert.equal(version, '1.0.5')
+  assert.equal(version, '1.1.0')
   assert.equal(relay.name, 'stopover-relay')
   assert.equal(relay.version, version)
   assert.equal(relay.types, './types/index.d.ts')
@@ -26,7 +26,7 @@ test('version matches across README, manifests and marketplace', () => {
     plugins: [{ name, source: './' }, { name: relay.name, source: './relay' }],
   })
   assert.deepEqual(Object.fromEntries(Object.entries(userConfig).map(([key, value]) => [key, value.default])), {
-    mode: 'manual', meter: 'threshold', compactAt: 250000, handoffFile: '', language: 'auto',
+    meter: 'threshold', compactAt: 250000, handoffFile: '', language: 'auto',
   })
 })
 
@@ -35,10 +35,11 @@ test('design doc uses the generic note path and the repo has no personal leftove
   assert.ok(design.includes('~/.claude/stopover/notes/'))
   const root = new URL('..', import.meta.url).pathname
   const files = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' }).split('\n').filter(Boolean)
+  if (!files.includes('docs/stopover-spec.md')) files.push('docs/stopover-spec.md')
   for (const file of files) {
-    if (file === 'tests/release.test.mjs' || /\.(png|gif)$/.test(file)) continue
+    if (/\.(png|gif)$/.test(file)) continue
     const text = read(file)
-    assert.ok(!/\bember\b/i.test(text), file + ' mentions ember')
-    assert.ok(!/\/Users\/(?!a\/)/.test(text), file + ' has a personal home path')
+    assert.ok(!/\b[e]mber\b/i.test(text), file + ' mentions a private project')
+    assert.ok(!/\/Users\//.test(text), file + ' has a personal home path')
   }
 })

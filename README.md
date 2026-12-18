@@ -1,19 +1,19 @@
-# Stopover 1.0.5
+# Stopover 1.1.0
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
-Stopover is a Claude Code plugin for long sessions. Before a conversation gets compacted or cleared, it has Claude write a short session note to a Markdown file. It checks that note on disk, and only after that does it compact or start a new session. The note can be any file you like, for example a note in your Obsidian vault.
+Stopover saves a Markdown note when you ask Claude Code to compact a conversation or start a new session. It checks the note on disk before it acts. You can also save the note and keep working in the same session.
 
-Without it, a long session ends in one of two ways. Claude Code's automatic compaction kicks in at a moment you didn't choose, or you run `/clear` and lose the thread. Stopover makes that moment predictable and leaves a record you can read later.
+Claude Code handles idle compaction for long sessions, and Stopover adds a snapshot and a reminder each time the engine compacts the conversation.
 
 ![Stopover in a terminal session: the row above the prompt passes the threshold, /stopover-compact writes the session note, checks it and compacts the conversation](assets/demo.gif)
 
 ## What you get
 
 - Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note keep separate sections, newest first, and Stopover leaves the other sections as they are.
-- In auto mode Stopover writes the note and compacts while the prompt cache is still warm, so the next message stays cheap. If the session keeps working past the threshold, it pauses new tool calls once and compacts before Claude Code's own auto-compaction would.
-- `/stopover-handoff` saves the note and clears the session. Your first message in the new session gets the saved section as hidden context, so Claude picks up where you left off.
-- At the limit, the row above the prompt shows context size and whether auto compact is on. In chat, Stopover shows one short line in English or Turkish. Claude receives the detailed instructions as hidden context.
+- `/stopover-handoff` clears the session after checking the note. Your first message in the new session gets the saved section as hidden context.
+- If the prompt cache is cold and the last answered turn updated your section, Stopover can reuse it without asking Claude to write it again.
+- The row above the prompt shows context size at the limit you choose. Stopover displays one short line in English or Turkish and sends Claude the detailed instructions as hidden context.
 - Stopover makes no network requests and no extra model calls to keep the cache warm. Snapshots and logs stay under `~/.claude/stopover/`.
 
 ## Requirements
@@ -39,22 +39,19 @@ claude plugin install stopover@stopover
 
 `stopover-relay` is installed with it. Restart Claude Code, then run `/stopover` to check that it is active.
 
-Stopover starts in manual mode: it shows the status row and responds to its commands, and does nothing on its own. To let it compact for you, run `/stopover auto` in a session or set `mode` to `auto` (see Settings).
-
 ## Using the status row
 
-At the limit, use **Save and compact** to save the note and compact the conversation, **Save, new session** to save the note and start a new session, or **Hide** to hide the row. Open **Settings** to turn **Auto compact** on or off and set the **Limit** for all sessions. The presets are 150K, 250K, 400K and 600K. Choose a dimmed preset to see the limit for the current model. Choose **Settings** again to close the panel.
+At the limit, choose **Save and compact** or **Save, new session**. **Hide** dismisses the row until the context crosses the limit again.
 
-**Pause in this session** stops automatic compaction and the tool gate until you choose **Resume auto compact**. You can still compact or start a new session manually. **Save note only** updates the note and leaves the conversation open.
+Open **Settings** to save the note on its own or change the limit for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **Recent** shows the last three actions with their local times. Choose **Settings** again to close the panel.
 
-The row shows when Stopover plans to compact or what it's waiting for. If there's room, **Recent** shows up to three actions with their local times. To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
+To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `/stopover` | Shows context size, limit, cache time, auto compact status, note path and the last five log entries. |
-| `/stopover auto` or `/stopover manual` | Switches the mode for this session only. |
+| `/stopover` | Shows the context size and limit, the note path and up to five recent log entries. |
 | `/stopover-note` | Writes and verifies the note without compacting or clearing the conversation. |
 | `/stopover-compact [focus]` | Writes the note, verifies it, then compacts. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
 | `/stopover-handoff` | Writes the note, verifies it, then clears the session. The saved section is attached to your first message in the new session. |
@@ -68,7 +65,6 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
   "pluginConfigs": {
     "stopover@stopover": {
       "options": {
-        "mode": "auto",
         "compactAt": 250000,
         "handoffFile": "~/Documents/Notes/Claude sessions.md",
         "language": "auto"
@@ -80,9 +76,8 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `manual` | `auto` lets Stopover write the note and compact on its own. `manual` only shows the row and runs commands. |
 | `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
-| `compactAt` | `250000` | Token count at which Stopover starts. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
+| `compactAt` | `250000` | Token count at which the row appears. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
 
@@ -100,16 +95,6 @@ Point `handoffFile` at a note in your vault:
 - iCloud vaults work. If iCloud has evicted the file (only a `.icloud` placeholder is on disk), Stopover stops with a short message instead of creating an empty note. Open the note once so iCloud downloads it.
 - If your project's `CLAUDE.md` or `AGENTS.md` defines its own session card format or closing routine, Claude follows that instead of the default layout.
 
-## How auto mode decides when to act
-
-Stopover reads the engine's real compaction window. On a model with a 1M context window, Claude Code may still compact at about 367K tokens, and Stopover sizes its thresholds from that figure.
-
-1. Once the context passes the threshold, Stopover waits for a quiet moment: at least two idle minutes, within the last ten minutes of the prompt cache. With the one-hour cache that is about 50 minutes after your last message. With the five-minute cache it is right after Claude finishes.
-2. The tool gate opens 40,000 tokens before Claude Code's own auto-compaction. If that point is unknown, it opens at 140% of the threshold or 85% of the window, whichever comes first. The gate blocks one tool call and asks Claude to wrap up. Then Stopover writes the note and compacts. Background shells and agents delay the gate until they finish or Claude Code is within 25,000 tokens of auto-compaction.
-3. Stopover runs at most two automatic rounds before you send another message. If you start typing or choose **Hide**, Stopover cancels the scheduled run.
-
-When Claude Code compacts on its own, Stopover leaves that summary alone. Afterwards it adds the snapshot path to your next message so Claude can recover details.
-
 ## What happens on disk
 
 | Path | Contents |
@@ -117,15 +102,17 @@ When Claude Code compacts on its own, Stopover leaves that summary alone. Afterw
 | your `handoffFile` | The session note. |
 | `~/.claude/stopover/notes/` | Default notes, one per project. |
 | `~/.claude/stopover/snapshots/<session>/` | A Markdown snapshot of the recent conversation, taken before each compaction. Secrets in common formats are masked, but treat these files as private. |
-| `~/.claude/stopover/log.jsonl` | One line per attempt, the last 2,000 kept. |
+| `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
 
 Results you may see in the log:
 
 | Result | Meaning |
 | --- | --- |
+| `started` | A requested action began. This entry appears only in the log file. |
 | `saved:note` | Stopover verified the note and left the conversation open. |
-| `compacted:direct` | Note verified. The relay handed the note and snapshot to the engine directly. |
-| `compacted:summarizer` | Note verified. Claude Code's summarizer compacted with Stopover's instructions. The desktop app takes this path. |
+| `saved:engine-compacted` | Claude Code already compacted the conversation, so Stopover kept the verified note and skipped a second summary. |
+| `card:reused` | Handoff used the section updated during the last answered turn. |
+| `compacted:summarizer` | Claude Code compacted with the verified note and Stopover's instructions. |
 | `cleared` | Handoff finished and the session was cleared. |
 | `compacted` (kind `official`) | Claude Code compacted on its own. Stopover did not change it. |
 | `failed:card…` | The note could not be verified. The conversation was left as it was. |
@@ -133,10 +120,9 @@ Results you may see in the log:
 
 ## Troubleshooting
 
-- **The row never shows up.** With `meter` set to `threshold`, it appears at the threshold, or when the cache is cold and the context is at least 150,000 tokens. Run `/stopover` to see the numbers.
+- **The row never shows up.** With `meter` set to `threshold`, it appears when the context reaches the limit. Run `/stopover` to see the numbers.
 - **`/stopover` is unknown.** Check `claude plugin list`. `stopover@stopover` and `stopover-relay@stopover` should both be enabled. Restart Claude Code after installing or updating.
 - **`failed:card-others-changed`.** Something else changed a part of the note that does not belong to a session section during the note turn. Stopover kept your conversation. Run `/stopover-compact` again.
-- **I want Claude Code's normal behaviour back for a session.** Run `/stopover manual`.
 
 ## Uninstall
 
@@ -152,6 +138,7 @@ Your notes stay where they are. Remove `~/.claude/stopover/` if you also want th
 
 ```bash
 claude plugin validate .
+claude plugin validate relay
 claude plugin test .
 claude plugin test relay
 node --test tests/
@@ -166,6 +153,15 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.1.0
+
+- Removed automatic mode and the tool gate. Stopover acts when you choose a button or run a command.
+- Removed Relay's direct compaction path. Stopover now uses Claude Code's summarizer.
+- If Claude Code compacts while the note is being written, handoff still runs and Save and compact skips a second summary.
+- Every attempt writes a `started` entry before work begins. Recent activity hides those entries.
+- With a cold cache, handoff can reuse a fresh note without a model turn.
+- Removed the cold-cache cost warning.
 
 ## 1.0.5
 

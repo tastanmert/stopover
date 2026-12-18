@@ -1,10 +1,5 @@
 export type StopoverSession = {
-  mode: 'auto' | 'manual' | null
-  paused?: boolean
   cardKey: string | null
-  idleSince: number | null
-  automatic: number
-  gateDisabled?: boolean
   afterCompact: boolean
   reminder: string | null
 }

@@ -1,6 +1,6 @@
 {
   "name": "stopover",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "description": "Saves and verifies a session note before compacting or clearing a Claude Code conversation.",
   "author": {
     "name": "tastanmert",
@@ -14,16 +14,6 @@
     "stopover-relay"
   ],
   "userConfig": {
-    "mode": {
-      "type": "string",
-      "title": "Mode",
-      "description": "Choose manual controls or automatic compaction with a tool call limit.",
-      "options": [
-        "manual",
-        "auto"
-      ],
-      "default": "manual"
-    },
     "meter": {
       "type": "string",
       "title": "Context row",

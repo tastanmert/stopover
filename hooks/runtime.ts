@@ -6,16 +6,15 @@ import type { CardWindow, EngineLimits, Settings } from './logic'
 export type Job = {
   id: string
   generation: number
-  kind: 'auto' | 'manual' | 'handoff' | 'note'
+  kind: 'manual' | 'handoff' | 'note'
   focus?: string
-  immediate?: boolean
 }
 export type Capture = { path: string; transcript: string; text: string }
-export type Waiting = { agents: number; shells: number; working: boolean }
 export type Attempt = {
   id: string
   kind: Job['kind'] | 'official'
   tokensBefore?: number
+  started?: Promise<void>
   capture?: Capture
 }
 export type Card = Job & {
@@ -29,6 +28,7 @@ export type Card = Job & {
   injected: boolean
   inline: boolean
   turnId?: string
+  engineCompacted?: boolean
   attempt: Attempt
 }
 export type CompactRequest = {
@@ -36,7 +36,6 @@ export type CompactRequest = {
   block: string
   capture: Capture
   instructions: string
-  direct: boolean
 }
 export type Stopover = {
   config: Settings
@@ -46,21 +45,17 @@ export type Stopover = {
   ready?: Promise<void>
   recent?: { expiresAt: number; rows: Promise<string> }
   tools: number
-  gated?: boolean
-  handoff?: { attempt: Attempt; reminder: string; requestedAt: number }
-  preparing?: Job
-  job?: Job & { at: number; plannedAt: number; busySince?: number; waiting?: Waiting; timer: Timer }
+  handoff?: { attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
+  preparing?: Attempt
   card?: Card
   interrupted?: string
   pendingCompact?: CompactRequest
   queued?: CompactRequest & { mark: string; timer: Timer }
-  visible: Set<string>
-  ticker?: Timer
-  dismissed?: { level: number; cold: boolean; expiry?: number }
-  late: boolean
+  turn?: { id: string; turnId: string; path: string; key: string; body: string }
+  freshCard?: { id: string; turnId: string; path: string; block: string }
+  dismissed?: boolean
 }
 
 export function createStopover(config: Settings): Stopover {
-  return { config, language: config.language === 'tr' ? 'tr' : 'en', generation: 0,
-    visible: new Set(), tools: 0, late: false }
+  return { config, language: config.language === 'tr' ? 'tr' : 'en', generation: 0, tools: 0 }
 }

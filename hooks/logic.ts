@@ -8,18 +8,16 @@ import type { Language } from './i18n'
 export const MINUTE = 60_000
 export type Settings = {
   language: Language | 'auto'
-  mode: 'manual' | 'auto'
   meter: 'threshold' | 'always'
   compactAt: number
   handoffFile: string
 }
 
 export function settings(options: PluginOptions): Settings {
-  const { mode, meter, language, compactAt, handoffFile } = options
+  const { meter, language, compactAt, handoffFile } = options
   const path = typeof handoffFile === 'string' ? handoffFile.trim() : ''
   const limit = typeof compactAt === 'string' && /^\d+$/.test(compactAt.trim()) ? Number(compactAt) : compactAt
   return {
-    mode: mode === 'auto' ? mode : 'manual',
     meter: meter === 'always' ? meter : 'threshold',
     language: language === 'en' || language === 'tr' ? language : 'auto',
     compactAt: typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : 250000,
@@ -32,18 +30,14 @@ export function detectLanguage(value: unknown): Language {
 }
 
 export const initial: StopoverSession = {
-  mode: null, paused: false, cardKey: null, automatic: 0, gateDisabled: false, idleSince: null, afterCompact: false, reminder: null,
+  cardKey: null, afterCompact: false, reminder: null,
 }
 
 export function checked(s: StopoverSession) {
-  if (!s || ![null, 'manual', 'auto'].includes(s.mode) || typeof s.afterCompact !== 'boolean' ||
-      (s.paused !== undefined && typeof s.paused !== 'boolean') ||
-      (s.gateDisabled !== undefined && typeof s.gateDisabled !== 'boolean') ||
-      !Number.isSafeInteger(s.automatic) || s.automatic < 0 ||
-      (s.idleSince !== null && !Number.isSafeInteger(s.idleSince)) ||
+  if (!s || typeof s.afterCompact !== 'boolean' ||
       (s.cardKey !== null && typeof s.cardKey !== 'string') ||
       (s.reminder !== null && typeof s.reminder !== 'string')) throw Error('Invalid session')
-  return s.paused === undefined ? { ...s, paused: false } : s
+  return { cardKey: s.cardKey, afterCompact: s.afterCompact, reminder: s.reminder }
 }
 
 export function tokens(n: number) {
@@ -73,44 +67,13 @@ export function threshold(u: SessionUsage, s: Settings, engine?: EngineLimits) {
   return Math.min(s.compactAt, maxThreshold(u, engine))
 }
 
-export function shellOverrideAt(engine?: EngineLimits) {
-  return engine?.engineAt === undefined ? Infinity : engine.engineAt - 25000
-}
-
-export function gateAt(u: SessionUsage, s: Settings, engine?: EngineLimits) {
-  const limit = threshold(u, s, engine)
-  if (engine?.engineAt !== undefined) return Math.max(limit, engine.engineAt - 40000)
-  const window = engine?.window ?? u.context.window
-  return Math.max(limit, Math.min(limit * 1.4, window > 0 ? window * 0.85 : Infinity))
-}
-
-export function meter(u: SessionUsage, now: number, s: Settings, language: Language, engine?: EngineLimits) {
-  const t = messages[language]
+export function meter(u: SessionUsage, s: Settings, language: Language, engine?: EngineLimits) {
   const n = u.context.tokens
-  const cache = u.promptCache
-  const left = cache?.expiresAt === undefined ? undefined : Math.ceil((cache.expiresAt - now) / MINUTE)
-  const cold = !!cache && (!cache.isWarm || (left !== undefined && left <= 0))
-  const cacheText = cold ? t.cold : left === undefined ? t.unknown : t.remaining(left)
   const limit = threshold(u, s, engine)
-  const text = t.context(n === undefined ? '?' : tokens(n), tokens(limit))
-  const level = n === undefined || n < limit ? 0 : n >= gateAt(u, s, engine) ? 2 : 1
-  if (cold && (n ?? 0) >= 150000) {
-    // Round the 12.5 tie to even, as in the 5-minute example.
-    const ratio = (cache.ttl === '5m' ? 1.25 : 2) / 0.1
-    return { text, cacheText, row: t.cost(ratio === 12.5 ? 12 : Math.round(ratio)), level, cold: true }
-  }
-  return { text, cacheText, row: level ? cold ? text + ' · ' + t.cold : text : null, level, cold: false }
+  const text = messages[language].context(n === undefined ? '?' : tokens(n), tokens(limit))
+  return { text, row: n !== undefined && n >= limit ? text : null }
 }
 
-export function planAt(u: SessionUsage, now: number, s: Settings, idle: number, immediate = false, engine?: EngineLimits) {
-  const end = u.promptCache?.expiresAt
-  if (!warm(u, now) || end === undefined || (u.context.tokens ?? 0) < threshold(u, s, engine)) return null
-  // Work after the gate does not wait for the cache to expire: it starts right away while the cache is warm.
-  const at = immediate ? idle : Math.max(idle + 2 * MINUTE, u.promptCache?.ttl === '5m' ? 0 : end - 10 * MINUTE)
-  return at < end ? at : null
-}
-
-const MAINTENANCE = "The most recent Stopover card turn was an automatic maintenance step, not a user request; do not treat it as the user's latest instruction."
 export const SUMMARY = `Preserve, in this order:
 1. The user's current goal and their last request, quoted verbatim.
 2. Decisions, rules and constraints the user stated in this session, verbatim where short.
@@ -118,7 +81,7 @@ export const SUMMARY = `Preserve, in this order:
 4. Open problems: failing tests by name, exact error messages, what is red or green.
 5. Approaches tried and ruled out, each with the reason.
 6. The exact next step.
-Drop raw tool output, resolved debugging, and file contents that can be re-read from disk.` + '\n' + MAINTENANCE
+Drop raw tool output, resolved debugging, and file contents that can be re-read from disk.`
 export const CARD_READY = 'STOPOVER-CARD-READY'
 export const HANDOFF_READY = 'STOPOVER-HANDOFF-READY'
 
@@ -175,6 +138,11 @@ function section(text: string, heading: string, knownKey?: string) {
     start = end
   }
   return { card, others, rest: rest + text.slice(start) }
+}
+
+export function sessionCard(text: string, key: string) {
+  const { card } = section(text, '', key)
+  return card?.body ? card : undefined
 }
 
 function cleanLines(text: string) {
