@@ -106,6 +106,9 @@ async function audit($: EngineInterface, app: Stopover, a: Attempt, result: stri
   } catch (error) { debug($, 'Günlük', error) }
 }
 
+// The band row is narrow: whole thousands are enough there.
+const round = (n: number) => n >= 1000 ? Math.round(n / 1000) + 'K' : String(n)
+
 async function history($: EngineInterface, language: Language, brief = false) {
   const t = messages[language]
   try {
@@ -120,13 +123,13 @@ async function history($: EngineInterface, language: Language, brief = false) {
       const row = JSON.parse(line)
       const result = String(row.result).replace(/[\r\n]/g, ' ').slice(0, 100)
       if (result === 'started') continue
-      const label = t.event(row.kind, result)
+      const label = (brief ? t.brief : t.event)(row.kind, result)
       if (brief && !label) continue
       const date = new Date(row.at)
       const time = date.toTimeString().slice(0, 5)
       const day = brief ? '' : [date.getDate(), date.getMonth() + 1].map(n => String(n).padStart(2, '0')).join('.') + ' '
       const counts = typeof row.tokensBefore === 'number' && typeof row.tokensAfter === 'number'
-        ? ' ' + tokens(row.tokensBefore) + ' → ' + tokens(row.tokensAfter) : ''
+        ? ' ' + (brief ? round : tokens)(row.tokensBefore) + ' → ' + (brief ? round : tokens)(row.tokensAfter) : ''
       rows.push(day + time + ' ' + (label ?? result) + counts)
     }
     return brief ? rows : rows.reverse()

@@ -54,6 +54,11 @@ export const messages = {
       notCleared: 'yeni oturum açılmadı', engine: 'yapılmadı, Claude Code özetledi',
       failed: 'hata oldu', noteFailed: 'not alınamadı',
     }),
+    brief: activity({
+      note: 'not alındı', official: 'oto özet', auto: 'oto özet', compacted: 'not + özet', cleared: 'not + yeni oturum',
+      skipped: 'yapılmadı', busy: 'yapılmadı', changed: 'yapılmadı', notCleared: 'yeni oturum açılmadı',
+      engine: 'yapılmadı', failed: 'hata', noteFailed: 'not alınamadı',
+    }),
     commands: {
       stopover: 'Durumu ve son kayıtları göster',
       'stopover-compact': 'Not al, sohbeti özetle, burada devam et',
@@ -92,6 +97,11 @@ export const messages = {
       skipped: 'not done', busy: 'not done, Claude was working', changed: 'not done, session changed',
       notCleared: 'fresh session did not start', engine: 'not done, Claude Code compacted',
       failed: 'failed', noteFailed: 'note failed',
+    }),
+    brief: activity({
+      note: 'note saved', official: 'auto compact', auto: 'auto compact', compacted: 'note + compact', cleared: 'note + fresh session',
+      skipped: 'not done', busy: 'not done', changed: 'not done', notCleared: 'no fresh session',
+      engine: 'not done', failed: 'failed', noteFailed: 'note failed',
     }),
     commands: {
       stopover: 'Show status and recent entries',

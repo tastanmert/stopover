@@ -488,12 +488,12 @@ for (const maxRows of [1, 2, 3, 4]) {
     expect(!!await ui.find({ key: 'threshold-600000' })).toBe(maxRows >= 2)
     expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 2)
     const text = await shown(ui)
-    for (const result of ['not alındı, özetlendi', 'card:inline', 'unknown-code']) expect(text).not.toContain(result)
+    for (const result of ['not + özet', 'card:inline', 'unknown-code']) expect(text).not.toContain(result)
     const time = new Date('2026-12-17T01:30:00Z').toTimeString().slice(0, 5)
-    for (const result of ['not alındı, yeni oturum açıldı', 'otomatik özetlendi', 'Claude Code otomatik özetledi']) {
+    for (const result of ['not + yeni oturum', 'oto özet']) {
       expect(text.includes(time + ' ' + result + ' 288K → 44K')).toBe(maxRows >= 3)
     }
-    expect(text.includes('Geçmiş ' + time + ' not alındı, yeni oturum açıldı')).toBe(maxRows >= 3)
+    expect(text.includes('Geçmiş ' + time + ' not + yeni oturum')).toBe(maxRows >= 3)
     const details = (await command($, 'stopover')).text
     expect(details).toContain('Claude Code otomatik özetledi 288K → 44K')
     expect(details).toContain('card:inline')

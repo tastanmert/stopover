@@ -1,4 +1,4 @@
-# Stopover 1.1.3
+# Stopover 1.1.4
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -153,6 +153,10 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.1.4
+
+- The History row uses short labels and whole thousands (`oto özet 343K → 42K`), so three entries fit on one line. `/stopover` keeps the full wording.
 
 ## 1.1.3
 
