@@ -1,7 +1,7 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import type { Timer } from 'claude-code'
 import type { Language } from './i18n'
-import type { CardWindow, EngineLimits, Settings } from './logic'
+import type { Candidate, EngineLimits, Settings } from './logic'
 
 type AutoTrigger = 'limit' | 'idle'
 export type Job = {
@@ -17,14 +17,24 @@ export type Attempt = {
   kind: Job['kind'] | 'official' | 'auto-compact'
   trigger?: AutoTrigger
   tokensBefore?: number
+  limit?: number
   started?: Promise<void>
+  attempt?: string
+  backup?: 'transcript' | 'messages' | 'none'
+  card?: 'verified' | 'previous' | 'snapshot'
+  turnStarted?: boolean
   capture?: Capture
 }
 export type Card = Job & {
-  requestedAt: number
   path: string
   before: string
-  windows: CardWindow[] | undefined // An unreadable window forces a full-turn comparison.
+  beforeKeys: Set<string>
+  keys: string[]
+  observed: Candidate[]
+  reusedKey?: string
+  others: Set<string>
+  warning?: string
+  beforePath?: string
   text: string
   instruction: string
   relay: boolean
@@ -38,7 +48,10 @@ export type CompactRequest = {
   card: Card
   block: string
   capture: Capture
-  instructions: string
+  running?: boolean
+  retryDeadline?: number
+  cancelled?: string
+  timer?: Timer
 }
 export type Stopover = {
   config: Settings
@@ -50,14 +63,15 @@ export type Stopover = {
   tools: number
   autoTimer?: Timer
   idleTimer?: Timer
-  handoff?: { attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
+  handoff?: { waiting?: boolean; attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
   preparing?: Attempt
   card?: Card
   interrupted?: string
   pendingCompact?: CompactRequest
   queued?: CompactRequest & { mark: string; timer: Timer }
-  turn?: { id: string; turnId: string; path: string; key: string; body: string }
-  freshCard?: { id: string; turnId: string; path: string; block: string }
+  note?: { path: string; version: number; size: number; mtimeMs: number; text: string }
+  turn?: { turnId: string; fresh?: Stopover['freshCard'] }
+  freshCard?: { id: string; turnId: string; path: string; block: string; key: string }
   dismissed?: boolean
 }
 

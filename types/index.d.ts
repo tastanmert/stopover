@@ -1,7 +1,10 @@
 export type StopoverSession = {
-  cardKey: string | null
+  cardKeys: string[]
+  lastVerifiedKey?: string
   afterCompact: boolean
-  autoNoted: boolean
+  auto: { attempts: number; nextAt: number | null; last: string | null } | null
+  cardInterruptedAt?: number
+  lastCompactAfter: number
   reminder: string | null
 }
 

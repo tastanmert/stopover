@@ -1,7 +1,7 @@
 {
   "name": "stopover",
-  "version": "1.3.0",
-  "description": "Saves and verifies a session note before compacting or clearing a Claude Code conversation.",
+  "version": "1.4.0",
+  "description": "Compacts Claude Code conversations with a session note or backup and verifies the note before clearing.",
   "author": {
     "name": "tastanmert",
     "url": "https://github.com/tastanmert"
@@ -27,7 +27,7 @@
     "compactAt": {
       "type": "number",
       "title": "Compaction threshold",
-      "description": "Token count at which to offer compaction, capped at 60% of the context window.",
+      "description": "Requested alert limit in tokens. Stopover adjusts it to the engine threshold and the size of the last summary.",
       "default": 250000
     },
     "mode": {

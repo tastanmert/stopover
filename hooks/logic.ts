@@ -34,14 +34,25 @@ export function detectLanguage(value: unknown): Language {
 }
 
 export const initial: StopoverSession = {
-  cardKey: null, afterCompact: false, autoNoted: false, reminder: null,
+  cardKeys: [], afterCompact: false, auto: null, lastCompactAfter: 0, reminder: null,
 }
 
-export function checked(s: StopoverSession) {
+export function checked(s: Partial<StopoverSession> & { cardKey?: string | null; autoNoted?: boolean }): StopoverSession {
   if (!s || typeof s.afterCompact !== 'boolean' ||
-      (s.cardKey !== null && typeof s.cardKey !== 'string') ||
       (s.reminder !== null && typeof s.reminder !== 'string')) throw Error('Invalid session')
-  return { cardKey: s.cardKey, afterCompact: s.afterCompact, autoNoted: s.autoNoted === true, reminder: s.reminder }
+  const cardKeys = new Set((s.cardKeys ?? []).filter(key => typeof key === 'string' && key))
+  if (typeof s.cardKey === 'string' && s.cardKey) cardKeys.add(s.cardKey)
+  const auto = s.auto ?? (s.autoNoted ? { attempts: 1, nextAt: null, last: null } : null)
+  return { cardKeys: [...cardKeys], afterCompact: s.afterCompact, auto, reminder: s.reminder,
+    lastVerifiedKey: s.lastVerifiedKey && cardKeys.has(s.lastVerifiedKey) ? s.lastVerifiedKey : undefined,
+    cardInterruptedAt: s.cardInterruptedAt, lastCompactAfter: s.lastCompactAfter ?? 0 }
+}
+
+export function orderedKeys(id: string, state: StopoverSession) {
+  const keys = new Set([id.slice(0, 8)])
+  if (state.lastVerifiedKey) keys.add(state.lastVerifiedKey)
+  for (const key of state.cardKeys.slice().reverse()) keys.add(key)
+  return [...keys]
 }
 
 export function tokens(n: number) {
@@ -51,7 +62,8 @@ export function tokens(n: number) {
 }
 
 export function desktopFallback(status: SessionState['status'] | undefined, error: unknown) {
-  return status === 'idle' || (status === undefined && String(error).includes('compaction here runs inside a turn'))
+  return (status === 'idle' || status === undefined) &&
+    /compaction here runs inside a turn|Desktop compaction unavailable/i.test(String(error))
 }
 
 export function warm(u: SessionUsage, now: number) {
@@ -61,19 +73,19 @@ export function warm(u: SessionUsage, now: number) {
 
 export type EngineLimits = { window: number; engineAt?: number }
 
-export function maxThreshold(u: SessionUsage, engine?: EngineLimits) {
-  const window = engine?.window ?? u.context.window
+export function maxThreshold(u: SessionUsage | undefined, engine?: EngineLimits) {
+  const window = engine?.window ?? u?.context.window ?? 0
   const limit = window > 0 ? Math.floor(window * 0.6) : Infinity
-  return engine?.engineAt === undefined ? limit : Math.min(limit, engine.engineAt - 60000)
+  return engine?.engineAt === undefined ? limit : engine.engineAt - 40000
 }
 
-export function threshold(u: SessionUsage, s: Settings, engine?: EngineLimits) {
-  return Math.min(s.compactAt, maxThreshold(u, engine))
+export function threshold(u: SessionUsage | undefined, s: Settings, engine?: EngineLimits, lastCompactAfter = 0) {
+  return Math.max(60000, lastCompactAfter + 40000, Math.min(s.compactAt, maxThreshold(u, engine)))
 }
 
-export function meter(u: SessionUsage, s: Settings, language: Language, engine?: EngineLimits) {
+export function meter(u: SessionUsage, s: Settings, language: Language, engine?: EngineLimits, lastCompactAfter = 0) {
   const n = u.context.tokens
-  const limit = threshold(u, s, engine)
+  const limit = threshold(u, s, engine, lastCompactAfter)
   const over = n !== undefined && n >= limit
   const suffix = over ? ' · ' + messages[language].over : ''
   const value = (n === undefined ? '?' : tokens(n)) + ' / ' + tokens(limit) + suffix
@@ -109,47 +121,40 @@ export function cardPrompt(path: string, id: string, n: number | undefined, limi
 }
 
 export function cardHeading(answer: string, marker = CARD_READY) {
-  const lines = answer.replace(/[\r\n]+$/, '').split(/\r?\n/)
-  const line = lines.at(-2)
-  if (lines.at(-1) !== marker || !line?.startsWith('STOPOVER-CARD: ## ')) return
-  const heading = line.slice('STOPOVER-CARD: '.length)
-  if (heading.slice(3).trim()) return heading
+  const lines = answer.split(/\r?\n/).map(line => line.trim().replace(/^`+|`+$/g, '').trim())
+  const end = lines.findLastIndex(line => line.startsWith(marker))
+  return lines.slice(0, end < 0 ? lines.length : end).reverse()
+    .map(line => /^STOPOVER-CARD:\s*`*(## .+?)`*$/.exec(line)?.[1]?.trimEnd()).find(Boolean)
 }
 
-function headingKey(heading: string) {
-  return heading.includes(' · ') ? heading.split(' · ').at(-1)!.trim() : ''
-}
+export type Section = { heading: string; key: string; block: string; body: string }
+export type Candidate = Section & { needsHint?: boolean }
 
-function section(text: string, heading: string, knownKey?: string) {
-  text = text.replace(/^\uFEFF/, '')
-  const headings = [...text.matchAll(/^#{1,2} [^\r\n]*/gm)]
-  const matches = headings.filter(m => m[0].startsWith('## ') &&
-    (m[0] === heading || (knownKey && m[0].endsWith(' · ' + knownKey))))
-  const ownKey = knownKey ?? headingKey(heading)
-  const others = new Map<string, number>()
-  let card: { block: string; body: string } | undefined
-  let rest = ''
+export function sections(text: string): Section[] {
+  text = text.replace(/^\uFEFF/, '').replace(/^---[ \t]*\r?\n[\s\S]*?^(?:---|\.\.\.)[ \t]*\r?$/m, (yaml, at) => at === 0 ? '' : yaml)
+  const result: Section[] = []
+  let fence = ''
   let start = 0
-  for (const [i, match] of headings.entries()) {
-    if (!match[0].startsWith('## ')) continue
-    const end = headings[i + 1]?.index ?? text.length
-    if (matches.length === 1 && match === matches[0]) {
-      const block = text.slice(match.index, end).trimEnd()
-      card = { block, body: block.slice(match[0].length).trim() }
-    } else {
-      const key = headingKey(match[0])
-      if (key === ownKey || !/^[a-f0-9-]{8}$/.test(key)) continue
-      others.set(key, (others.get(key) ?? 0) + 1)
-    }
-    rest += text.slice(start, match.index)
-    start = end
+  let heading = ''
+  function add(end: number) {
+    const block = text.slice(start, end).trimEnd()
+    if (!block) return
+    const key = heading.trimStart().startsWith('## ') && heading.includes(' · ') ? heading.split(' · ').at(-1)!.trim() : ''
+    result.push({ heading, key, block, body: block.slice(heading.length).trim() })
   }
-  return { card, others, rest: rest + text.slice(start) }
-}
-
-export function sessionCard(text: string, key: string) {
-  const { card } = section(text, '', key)
-  return card?.body ? card : undefined
+  for (const match of text.matchAll(/^ {0,3}(`{3,}|~{3,}|#{1,2} )[^\r\n]*/gm)) {
+    const token = match[1]!
+    if (fence) {
+      if (token.startsWith(fence) && match[0].trim() === token) fence = ''
+    } else if (!token.startsWith('#')) fence = token
+    else {
+      add(match.index!)
+      start = match.index!
+      heading = match[0].trimEnd()
+    }
+  }
+  add(text.length)
+  return result
 }
 
 function cleanLines(text: string) {
@@ -160,34 +165,158 @@ export function sameNote(a: string, b: string) {
   return a === b || cleanLines(a) === cleanLines(b)
 }
 
-function normalizeRest(text: string) {
-  return cleanLines(text).replace(/\n{3,}/g, '\n\n').trimStart()
-}
-
-function preserved(previous: ReturnType<typeof section>, current: ReturnType<typeof section>) {
-  for (const [key, count] of previous.others) {
-    if ((current.others.get(key) ?? 0) < count) return false
+// Match unchanged siblings first, including repeated keys and reordered sections.
+export function changes(pre: string, post: string) {
+  const previous = sections(pre)
+  const current = sections(post)
+  const unchanged = new Map<string, Section[]>()
+  for (const part of previous) {
+    const block = cleanLines(part.block)
+    const group = unchanged.get(block) ?? []
+    group.push(part)
+    unchanged.set(block, group)
   }
-  return normalizeRest(current.rest) === normalizeRest(previous.rest)
+  const changed = current.filter(part => {
+    const old = unchanged.get(cleanLines(part.block))?.pop()
+    if (!old) return true
+    return false
+  })
+  const removedOrEdited = [...unchanged.values()].flat()
+  const byKey = new Map<string, Section[]>()
+  for (const part of removedOrEdited) {
+    const group = byKey.get(part.key) ?? []
+    group.push(part)
+    byKey.set(part.key, group)
+  }
+  const addedOrEdited = changed.filter(part => {
+    const group = byKey.get(part.key)
+    if (!group?.length) return true
+    const index = group.findIndex(old => old.heading === part.heading)
+    if (index < 0 && !part.key) return true
+    const old = group.splice(index < 0 ? 0 : index, 1)[0]!
+    return !sameNote(old.body, part.body)
+  })
+  return { changed, addedOrEdited, removedOrEdited, previous }
 }
 
-export type CardWindow = { pre: string; post: string }
+export function ambiguous(parts: Section[]) {
+  return new Set(parts.map(p => p.key).filter(Boolean)).size > 1
+}
 
-export function verifyCard(before: string, after: string, heading: string, knownKey?: string, windows?: CardWindow[]) {
-  const current = section(after, heading)
-  if (!current.card?.body) return { error: 'failed:card' }
-  const previous = section(before, heading, knownKey)
-  const intact = windows === undefined ? preserved(previous, current) :
-    windows.every(({ pre, post }) => preserved(section(pre, heading, knownKey), section(post, heading)))
-  if (!intact) return { error: 'failed:card-others-changed' }
-  if (previous.card && sameNote(current.card.body, previous.card.body)) return { error: 'failed:card' }
-  return { block: current.card.block }
+export type ToolEvidence = { expected: string } | { command: string }
+
+export function toolEvidence(pre: string, post: string, source?: ToolEvidence) {
+  if (!source) return () => false
+  if ('command' in source) return (p: Section) =>
+    !!p.heading && (source.command.includes(p.heading) || p.key.length === 8 && source.command.includes(p.key))
+  if (source.expected === post) return () => true
+  const blocks = new Set(changes(pre, source.expected).changed.map(p => cleanLines(p.block)))
+  return (p: Section) => blocks.has(cleanLines(p.block))
+}
+
+export function cardWindow(beforeKeys: Set<string>, keys: string[], pre: string, post: string,
+    accepts: (p: Section) => boolean = () => true) {
+  const { changed, removedOrEdited, previous } = changes(pre, post)
+  const witnessed = changed.filter(accepts)
+  const foreign = removedOrEdited.filter(p => !keys.includes(p.key))
+  const existing = new Set(previous.map(p => p.key))
+  const added = witnessed.filter(p => p.key && !keys.includes(p.key) && !beforeKeys.has(p.key) && !existing.has(p.key) &&
+    !foreign.some(old => old.key && (old.body && sameNote(old.body, p.body) ||
+      old.heading.slice(0, -old.key.length) === p.heading.slice(0, -p.key.length))))
+  const owned = new Set(ambiguous(witnessed) ? keys : [...keys, ...added.map(p => p.key)])
+  const observed: Candidate[] = witnessed.filter(p => owned.has(p.key))
+  // Unresolved additions cannot authorize further edits or win by order alone.
+  if (ambiguous(added)) observed.push(...added.map(p => ({ ...p, needsHint: true })))
+  return { observed,
+    others: [...new Set([...foreign, ...changed.filter(p => !owned.has(p.key))]
+      .map(p => p.heading || '(intro)'))] }
+}
+
+export function foreignParts(pre: string, post: string, keys: string[]) {
+  return changes(pre, post).removedOrEdited.filter(p => !keys.includes(p.key)).map(p => p.heading || '(intro)')
+}
+
+function normalizeEditText(text: string) {
+  return text.replace(/[‘’‚‛]/g, "'").replace(/[“”„‟]/g, '"').replace(/\r\n/g, '\n')
+}
+
+function previewNormalizedEdit(text: string, from: string, to: string, all: boolean) {
+  const normalized = normalizeEditText(text)
+  const needle = normalizeEditText(from)
+  let index = normalized.indexOf(needle)
+  if (index < 0 || !all && index !== normalized.lastIndexOf(needle)) return
+
+  // Map normalized offsets back to the original text, accounting for each removed CR.
+  const lineBreaks = text.matchAll(/\r\n/g)
+  let lineBreak = lineBreaks.next().value
+  let removed = 0
+  const originalIndex = (offset: number) => {
+    while (lineBreak && lineBreak.index < offset + removed) {
+      removed++
+      lineBreak = lineBreaks.next().value
+    }
+    return offset + removed
+  }
+  const defaultLineEnding = text.match(/\r?\n/)?.[0]
+  const pieces: string[] = []
+  let end = 0
+  while (index >= 0) {
+    const start = originalIndex(index)
+    pieces.push(text.slice(end, start))
+    end = originalIndex(index + needle.length)
+    const lineEnding = text.slice(start, end).match(/\r?\n/)?.[0] ?? defaultLineEnding
+    pieces.push(lineEnding === '\r\n' ? to.replace(/\r?\n/g, '\r\n') : to)
+    index = normalized.indexOf(needle, index + needle.length)
+  }
+  return pieces.join('') + text.slice(end)
+}
+
+export function previewEdit(text: string, tool: string, input: Record<string, unknown>) {
+  if (tool === 'Write') return typeof input.content === 'string' ? input.content : undefined
+  const edits = tool === 'MultiEdit' ? input.edits : tool === 'Edit' ? [input] : undefined
+  if (!Array.isArray(edits)) return
+  for (const edit of edits) {
+    const { old_string: from, new_string: to, replace_all: all } = edit ?? {}
+    if (typeof from !== 'string' || !from || typeof to !== 'string') return
+    const index = text.indexOf(from)
+    if (index >= 0) {
+      if (!all && index !== text.lastIndexOf(from)) return
+      text = text.split(from).join(to)
+    } else {
+      const expected = previewNormalizedEdit(text, from, to, !!all)
+      if (expected === undefined) return
+      text = expected
+    }
+  }
+  return text
+}
+
+export function sessionCard(text: string, key: string) {
+  const matches = sections(text).filter(part => part.key === key && key)
+  return matches.length === 1 && matches[0]?.body ? matches[0] : undefined
+}
+
+export function verifyCard(text: string, keys: string[], observed: Candidate[], hint?: string) {
+  // A new key is provisional until its observed block wins verification on disk.
+  const disk = sections(text).filter(p => p.body && p.key)
+  let verified: Section | undefined
+  if (hint !== undefined) {
+    const matching = disk.filter(p => p.heading === hint.trimEnd() &&
+      observed.some(change => sameNote(p.block, change.block)))
+    if (matching.length === 1) verified = matching[0]
+  } else {
+    for (let i = observed.length - 1; i >= 0 && !verified; i--) {
+      const change = observed[i]!
+      if (!change.needsHint) verified = disk.find(p => sameNote(p.block, change.block))
+    }
+  }
+  if (verified) return { section: verified, tier: 'verified' as const }
+  const previous = keys.map(key => disk.find(p => p.key === key)).find(Boolean)
+  return { section: previous, tier: previous ? 'previous' as const : 'snapshot' as const }
 }
 
 export function recheckCard(after: string, block: string) {
-  const heading = block.split(/\r?\n/, 1)[0]!.trimEnd()
-  const current = section(cleanLines(after), heading)
-  if (!current.card || !sameNote(current.card.block, block)) return 'failed:card'
+  if (!sections(after).some(p => sameNote(p.block, block))) return 'failed:card'
 }
 
 export function mismatch(card: string, measured?: number) {
@@ -199,24 +328,11 @@ export function mismatch(card: string, measured?: number) {
   return false
 }
 
-export function ownedCardKey(before: string, heading: string, cardKey: string | null, id: string) {
-  const key = headingKey(heading)
-  if (!key) return null
-  const lines = before.replace(/^\uFEFF/, '').split(/\r?\n/)
-  if (cardKey !== null && key !== cardKey) {
-    // A project protocol may key cards by its own session id. Take the new key only for a
-    // heading this turn added, and only while no section still carries the old key.
-    const stale = lines.some(line => /^#{1,2} /.test(line) && headingKey(line) === cardKey)
-    return stale || lines.includes(heading) ? null : key
-  }
-  if (cardKey !== null || key === id.slice(0, 8)) return key
-  return lines.includes(heading) ? null : key
-}
-
 export function instructions(focus: string | undefined, card: string, capture: { path: string; transcript: string; text: string }) {
-  return (focus ? focus + '\n\n' : '') + SUMMARY + '\n\nSession handoff card:\n' + card +
-    '\n\nVerbatim state snapshot (newest first, saved at ' + capture.path + '):\n' + capture.text +
-    '\n\nFull transcript: ' + capture.transcript + '. If a detail is missing, read it from there instead of guessing.'
+  return (focus ? focus + '\n\n' : '') + SUMMARY +
+    (card ? '\n\nSession handoff card:\n' + card : '') +
+    (capture.path ? '\n\nVerbatim state snapshot (newest first, saved at ' + capture.path + '):\n' + capture.text : '') +
+    (capture.transcript ? '\n\nFull transcript: ' + capture.transcript + '. If a detail is missing, read it from there instead of guessing.' : '')
 }
 
 const shortened = '[truncated, full text in transcript]'

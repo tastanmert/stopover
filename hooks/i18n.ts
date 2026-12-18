@@ -3,11 +3,12 @@ export type Language = 'tr' | 'en'
 function activity(labels: {
   note: string; autoNote: string; autoCompact: string; official: string; auto: string; compacted: string; cleared: string
   skipped: string; busy: string; changed: string; notCleared: string; engine: string
-  failed: string; noteFailed: string
+  failed: string; noteFailed: string; unchanged: string
 }) {
   return (kind: unknown, result: string) => {
     if (kind === 'auto-compact' && result === 'compacted:summarizer') return labels.autoCompact
     if (kind === 'auto-note' && (result === 'saved:note' || result === 'saved:fresh-card')) return labels.autoNote
+    if (result === 'saved:unchanged') return labels.unchanged
     if (result === 'saved:note' || result === 'saved:engine-compacted') return labels.note
     if (result === 'compacted' || result.startsWith('compacted:')) {
       if (kind === 'official') return labels.official
@@ -16,7 +17,7 @@ function activity(labels: {
     if (result === 'cleared') return labels.cleared
     if (result === 'skipped:blocked') return labels.busy
     if (result === 'skipped:session-changed') return labels.changed
-    if (result === 'skipped:handoff-not-cleared') return labels.notCleared
+    if (result === 'waiting:handoff' || result === 'skipped:handoff-not-cleared') return labels.notCleared
     if (result === 'skipped:engine-compacted') return labels.engine
     if (result.startsWith('skipped:')) return labels.skipped
     if (result.startsWith('failed:')) return kind === 'note' || kind === 'auto-note' ? labels.noteFailed : labels.failed
@@ -35,20 +36,28 @@ export const messages = {
     autoWriting: 'Stopover: bağlam uyarı sınırını geçti, oturum notu alınıyor.',
     autoCompacting: 'Stopover: bağlam uyarı sınırını geçti. Önce not alınıyor, sonra sohbet özetlenecek.',
     idleCompacting: 'Stopover: oturum uzun süredir boşta. Önce not alınıyor, sonra sohbet özetlenecek.',
-    autoDone: 'Not alındı ve sohbet özetlendi.',
     maxThreshold: (n: string) => 'Bu model en fazla ' + n + ' alıyor',
     thresholdSaved: (n: string) => 'Bağlam ' + n + ' olunca uyaracağım (tüm oturumlar)',
     note: 'Sadece not al', writing: 'Stopover: oturum notu alınıyor.',
     alreadyCompacted: 'Not alındı. Claude Code bu arada sohbeti kendisi özetledi.',
     reused: 'Not zaten güncel, yeni oturum açılıyor.',
+    unchanged: 'Not değişmedi; önceki not duruyor.',
     saved: 'Not alındı, sohbet olduğu gibi duruyor.',
     card: 'Stopover: önce not alınıyor, sonra sohbet özetlenecek.',
     closing: 'Stopover: önce not alınıyor, sonra yeni oturum açılacak.',
-    cardFailed: 'Not alınamadı, sohbete dokunulmadı.',
-    noteMissing: 'Not dosyası oluşturulamadı. Klasörü ve yazma iznini kontrol et.',
-    snapshotFailed: 'Yedek kopya alınamadı, sohbet özetlenmedi.',
+    noteError: (reason: string) => 'Not doğrulanamadı: ' + reason + '. Sohbet olduğu gibi duruyor.',
+    unreadable: 'dosya okunamadı', missing: 'bu oturumun bölümü bulunamadı', incomplete: 'model yanıtı yarıda kaldı',
+    waiting: 'Not doğrulanamadı, yeni oturum açılmadı. Tekrar bas ya da /clear yaz; not yolu yeni oturuma taşınacak.',
+    others: (titles: string, path: string) => 'Not dosyasında bu oturumun dışındaki şu bölümler de değişti: ' + titles +
+      (path ? '. Önceki hali: ' + path : '. Önceki hali kaydedilemedi.'),
+    backupDone: (path: string) => path ? 'Not doğrulanamadı; sohbet yedek kopyayla özetlendi. Yedek: ' + path + '.'
+      : 'Not doğrulanamadı ve yedek alınamadı. Sohbet özetlendi.',
+    gaveUp: 'Otomatik özet üç kez yapılamadı. Özetle, devam et ile elle deneyebilirsin.',
+    submitFailed: 'Gönderilemedi, tekrar dene.',
+    skipped: (reason: string) => 'Claude Code özeti atladı: ' + reason,
+    engineDone: 'Claude Code bu arada sohbeti kendisi özetledi.',
     failed: 'İşlem tamamlanamadı.', cancelled: 'İşlem iptal edildi.',
-    queued: 'Not yazılıyor.', done: 'Not alındı, sohbet özetlendi.',
+    queued: 'Not yazılıyor.', done: 'Not alındı ve sohbet özetlendi.',
     autoCompacted: (before: string, after: string, backup: boolean) =>
       'Claude Code sohbeti otomatik özetledi (' + before + ' → ' + after + ').' + (backup ? ' Yedek kopya alındı.' : ''),
     clearFailed: 'Yeni oturum açılamadı. /clear yazarak açabilirsin.',
@@ -62,13 +71,13 @@ export const messages = {
       compacted: 'not alındı, özetlendi', cleared: 'not alındı, yeni oturum açıldı',
       skipped: 'yapılmadı', busy: 'yapılmadı, Claude çalışıyordu', changed: 'yapılmadı, oturum değişti',
       notCleared: 'yeni oturum açılmadı', engine: 'yapılmadı, Claude Code özetledi',
-      failed: 'hata oldu', noteFailed: 'not alınamadı',
+      failed: 'hata oldu', noteFailed: 'not alınamadı', unchanged: 'not değişmedi',
     }),
     brief: activity({
       autoNote: 'oto not', autoCompact: 'oto not + özet',
       note: 'not alındı', official: 'oto özet', auto: 'oto özet', compacted: 'not + özet', cleared: 'not + yeni oturum',
       skipped: 'yapılmadı', busy: 'yapılmadı', changed: 'yapılmadı', notCleared: 'yeni oturum açılmadı',
-      engine: 'yapılmadı', failed: 'hata', noteFailed: 'not alınamadı',
+      engine: 'yapılmadı', failed: 'hata', noteFailed: 'not alınamadı', unchanged: 'not değişmedi',
     }),
     commands: {
       stopover: 'Durumu ve son kayıtları göster',
@@ -88,20 +97,28 @@ export const messages = {
     autoWriting: 'Stopover: past the alert limit, saving a session note.',
     autoCompacting: 'Stopover: past the alert limit. Saving a note, then compacting the conversation.',
     idleCompacting: 'Stopover: the session has been idle. Saving a note, then compacting the conversation.',
-    autoDone: 'Note saved and the conversation compacted.',
     maxThreshold: (n: string) => 'This model goes up to ' + n,
     thresholdSaved: (n: string) => 'Will alert at ' + n + ' (all sessions)',
     note: 'Just save a note', writing: 'Stopover: saving a session note.',
     alreadyCompacted: 'Note saved. Claude Code compacted the conversation in the meantime.',
     reused: 'The note is up to date. Starting a fresh session.',
+    unchanged: 'The note did not change; the previous note is kept.',
     saved: 'Note saved. The conversation is unchanged.',
     card: 'Stopover: saving a note first, then compacting.',
     closing: 'Stopover: saving a note first, then starting a fresh session.',
-    cardFailed: 'Could not save the note. Nothing else was changed.',
-    noteMissing: 'Could not create the note. Check the folder and write permissions.',
-    snapshotFailed: 'Could not save a backup copy, so nothing was compacted.',
+    noteError: (reason: string) => 'Could not verify the note: ' + reason + '. The conversation is unchanged.',
+    unreadable: 'could not read the file', missing: 'no section found for this session', incomplete: 'the model stopped mid-reply',
+    waiting: 'Could not verify the note. No new session started. Try again or type /clear to carry the note path over.',
+    others: (titles: string, path: string) => 'Sections outside this session also changed: ' + titles +
+      (path ? '. Previous version: ' + path : '. Could not save the previous version.'),
+    backupDone: (path: string) => path ? 'Could not verify the note. Compacted with the backup at ' + path + '.'
+      : 'Could not verify the note or save a backup. Conversation compacted.',
+    gaveUp: 'Auto compaction failed three times. Use Compact & continue to try again.',
+    submitFailed: 'Could not send the request. Try again.',
+    skipped: (reason: string) => 'Claude Code skipped compaction: ' + reason,
+    engineDone: 'Claude Code compacted the conversation in the meantime.',
     failed: 'Could not complete the operation.', cancelled: 'Operation cancelled.',
-    queued: 'Writing the note.', done: 'Note saved, conversation compacted.',
+    queued: 'Writing the note.', done: 'Note saved and the conversation compacted.',
     autoCompacted: (before: string, after: string, backup: boolean) =>
       'Claude Code compacted the conversation automatically (' + before + ' → ' + after + ').' + (backup ? ' Backup copy saved.' : ''),
     clearFailed: 'Could not start a fresh session. Type /clear to do it.',
@@ -115,13 +132,13 @@ export const messages = {
       compacted: 'note saved, compacted', cleared: 'note saved, fresh session',
       skipped: 'not done', busy: 'not done, Claude was working', changed: 'not done, session changed',
       notCleared: 'fresh session did not start', engine: 'not done, Claude Code compacted',
-      failed: 'failed', noteFailed: 'note failed',
+      failed: 'failed', noteFailed: 'note failed', unchanged: 'note unchanged',
     }),
     brief: activity({
       autoNote: 'auto note', autoCompact: 'auto note + compact',
       note: 'note saved', official: 'auto compact', auto: 'auto compact', compacted: 'note + compact', cleared: 'note + fresh session',
       skipped: 'not done', busy: 'not done', changed: 'not done', notCleared: 'no fresh session',
-      engine: 'not done', failed: 'failed', noteFailed: 'note failed',
+      engine: 'not done', failed: 'failed', noteFailed: 'note failed', unchanged: 'note unchanged',
     }),
     commands: {
       stopover: 'Show status and recent entries',

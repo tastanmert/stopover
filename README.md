@@ -1,16 +1,14 @@
-# Stopover 1.3.0
+# Stopover 1.4.0
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
-Stopover saves a Markdown note when you ask Claude Code to compact a conversation or start a new session. It checks the note on disk before it acts. You can also save the note and keep working in the same session.
-
-In Auto mode, Stopover saves a note and asks Claude Code to compact when the session is idle. If Claude Code compacts first, Stopover saves a snapshot and adds a reminder to your next message.
+Stopover asks Claude Code to keep a Markdown note for each session. You can save the note and keep working, compact the conversation or start a fresh session. Only a verified note lets Stopover clear the conversation.
 
 ![Stopover in a terminal session: the row above the prompt passes the threshold, /stopover-compact writes the session note, checks it and compacts the conversation](assets/demo.gif)
 
 ## What you get
 
-- Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note keep separate sections, newest first, and Stopover leaves the other sections as they are.
+- Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note use separate sections, newest first.
 - `/stopover-handoff` clears the session after checking the note. Your first message in the new session gets the saved section as hidden context.
 - If the prompt cache is cold and the last answered turn updated your section, Stopover can reuse it without asking Claude to write it again.
 - The row above the prompt shows context size at the limit you choose. Stopover displays one short line in English or Turkish and sends Claude the detailed instructions as hidden context.
@@ -47,14 +45,16 @@ Open **Settings** to save just the note or change the alert limit and mode for a
 
 **Manual** is the default. Use a button or command to save a note or compact the conversation.
 
-**Auto** saves a note, checks it on disk and asks Claude Code to compact. It never runs `/clear`.
+**Auto** asks Claude Code to compact with the best session note it can verify. It never runs `/clear`.
 
 - At or above the alert limit, Stopover waits three seconds after Claude finishes an answer. If the answer already updated your section, Stopover uses it without another model turn.
 - From 200K tokens up to the alert limit, Stopover waits 45 minutes after the last turn. This gives it a chance to save the note before Claude Code's idle compaction. If your computer sleeps, Claude Code may compact first.
 
-Typing or sending a message cancels the wait, as does starting another turn. Switching to Manual, clearing or changing sessions, and a successful engine compaction also cancel it. Claude must be idle with an empty prompt box and no running tools or background shells. If blocked at the limit, Stopover checks again after the next answer. After the 45-minute wait it can retry twice, five minutes apart.
+Stopover checks the timers when you open or load a session and when you switch to Auto. Typing or starting a turn cancels the wait. Claude must be idle with an empty prompt box and no active tool calls. Background shells only block **Start fresh**.
 
-Once work starts at the limit, Stopover makes one attempt per crossing, even if it fails. If you stop it by typing or sending a message, the next answer can start it again. Compaction, a new session or a drop below the limit also lets it try again.
+After a failed automatic attempt, Stopover waits a minute before trying again. A second failure extends the wait to five minutes. After three failures it suggests **Compact & continue**. A rejected prompt gets one retry. If Claude Code explicitly skips compaction, Stopover shows the reason and stops retrying. Cancelling a card turn costs no attempt and pauses new automatic card turns for ten minutes.
+
+At 95% of the context window Stopover skips the note request. It uses your last section if it can verify it on disk. Without a usable note, it sends the summarizer a backup and the transcript path. If both backup methods fail, Claude can still compact using the conversation and transcript path.
 
 To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
@@ -64,8 +64,8 @@ To keep **Settings** visible below the limit, set `meter` to `always` in `/confi
 | --- | --- |
 | `/stopover` | Shows the context size and limit, current mode, note path and up to five recent log entries. |
 | `/stopover-note` | Writes and verifies the note without compacting or clearing the conversation. |
-| `/stopover-compact [focus]` | Writes the note, verifies it, then compacts. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
-| `/stopover-handoff` | Writes the note, verifies it, then clears the session. The saved section is attached to your first message in the new session. |
+| `/stopover-compact [focus]` | Compacts with your latest verified section or a backup. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
+| `/stopover-handoff` | Clears only after verifying an updated note. If verification or clearing fails, type `/clear` within ten minutes to carry over the paths and any available section. |
 
 ## Settings
 
@@ -90,7 +90,7 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
 | --- | --- | --- |
 | `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
 | `mode` | `manual` | Choose `auto` to save a note and compact at the limit or after 45 minutes idle from 200K tokens. |
-| `compactAt` | `250000` | Token count at which the row appears. The effective threshold is the lowest of this value, 60% of the engine's compaction window, and 60,000 tokens before Claude Code's own auto-compaction. `/stopover` shows the value in use. |
+| `compactAt` | `250000` | Token count at which the row appears. Stopover leaves 40K tokens before engine compaction, or caps the limit at 60% of the window when the engine limit is unknown. The alert stays at or above 60K and at least 40K above the last summary size. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
 
@@ -102,10 +102,9 @@ Point `handoffFile` at a note in your vault:
 "handoffFile": "~/Library/Mobile Documents/iCloud~md~obsidian/Documents/MyVault/Claude/Sessions.md"
 ```
 
-- Frontmatter, the title, intro text, wikilinks and callouts are kept. Each session's section is a normal `##` heading, so it shows up in the outline and in search.
-- New sections go at the top, right before the first `##` heading. A session that already has a section updates it in place.
-- Several sessions can write to the same note at the same time. Each one only checks its own section and accepts sections that other sessions add or update.
-- iCloud vaults work. If iCloud has evicted the file (only a `.icloud` placeholder is on disk), Stopover stops with a short message instead of creating an empty note. Open the note once so iCloud downloads it.
+- Claude adds new sections above the first `##` heading and updates existing sections in place. Stopover ignores YAML front matter and headings inside code fences.
+- When a note contains another section, Stopover rejects a full-file Write and asks Claude to edit its own section. During a card turn it also checks Edit and MultiEdit for changes to neighboring sections. A shell command can still change other sections. In that case Stopover saves the previous note under `snapshots/` and attaches a warning to your next message. It leaves the shared file as written.
+- If iCloud has evicted the file, open the note once to download it. Stopover leaves the placeholder alone and can still compact using a backup.
 - If your project's `CLAUDE.md` or `AGENTS.md` defines its own session card format or closing routine, Claude follows that instead of the default layout.
 
 ## What happens on disk
@@ -114,29 +113,33 @@ Point `handoffFile` at a note in your vault:
 | --- | --- |
 | your `handoffFile` | The session note. |
 | `~/.claude/stopover/notes/` | Default notes, one per project. |
-| `~/.claude/stopover/snapshots/<session>/` | A Markdown snapshot of the recent conversation, taken before each compaction. Secrets in common formats are masked, but treat these files as private. |
+| `~/.claude/stopover/snapshots/<session>/` | Conversation backups mask common secret formats. A `note-before-*.md` file contains the original shared note in full. Keep these files private. |
 | `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
 
-Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
+The `attempt` field links entries for one operation. Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
 
 | Result | Meaning |
 | --- | --- |
 | `started` | A requested action began. This entry appears only in the log file. |
-| `saved:note` | Stopover verified the note and left the conversation open. |
+| `saved:note` | Stopover verified the update and left the conversation open. |
+| `saved:unchanged` | The previous note is still on disk. |
 | `saved:fresh-card` | In 1.2.0, the last answer updated the note. Older automatic saves use kind `auto-note`. |
 | `saved:engine-compacted` | Claude Code already compacted the conversation, so Stopover kept the verified note and skipped a second summary. |
 | `card:reused` | Auto or handoff used the section updated during the last answer. |
-| `compacted:summarizer` | Claude Code compacted with the verified note and Stopover's instructions. |
+| `compacted:summarizer` | Claude Code compacted. The `card` field records `verified`, `previous` or `snapshot`. |
+| `compacted:by-other` | Another summary finished while Stopover was waiting. |
+| `compacted:detected` | Context size dropped below 60% of its original size, so Stopover skipped the retry. |
 | `cleared` | Handoff finished and the session was cleared. |
 | `compacted` (kind `official`) | Claude Code compacted on its own. Stopover did not change it. |
-| `failed:card…` | The note could not be verified. The conversation was left as it was. |
+| `waiting:handoff` | Stopover kept the conversation open. The handoff paths are available for ten minutes. |
+| `failed:note` | Just save a note could not verify a section. The notice explains why. |
 | `skipped:…` | Stopover stood down, for example because you were typing or the session was busy. |
 
 ## Troubleshooting
 
 - **The row never shows up.** With `meter` set to `threshold`, it appears when the context reaches the limit. Run `/stopover` to see the numbers.
 - **`/stopover` is unknown.** Check `claude plugin list`. `stopover@stopover` and `stopover-relay@stopover` should both be enabled. Restart Claude Code after installing or updating.
-- **`failed:card-others-changed`.** Something else changed a part of the note that does not belong to a session section during the note turn. Stopover kept your conversation. Run `/stopover-compact` again.
+- **`card:others-changed-kept`**. Check the listed sections against the `note-before-*.md` file before restoring any text. Another session may have archived its own section.
 
 ## Uninstall
 
@@ -167,6 +170,14 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.4.0
+
+- Compaction no longer stops halfway. Stopover uses this session's verified note, then an earlier verified note, then the conversation backup.
+- Stopover recognizes sections keyed by a project's own session ID, including sections written before Stopover asked. Only edits made by this session's own tool calls count as proof.
+- Edits that would change another session's section are refused. If another process changes the note during a turn, Stopover keeps a copy of the earlier note.
+- Auto retries temporary failures up to three times per crossing and waits longer after you interrupt it. Background shells no longer block compaction.
+- If a handoff cannot verify the note, the session stays open. Running `/clear` yourself within ten minutes still carries the note path over.
 
 ## 1.3.0
 

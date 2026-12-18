@@ -1,8 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 import { messages } from './i18n'
-import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, ownedCardKey, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
-  parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold } from './logic'
+import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, cardWindow, changes, foreignParts, previewEdit, sections, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
+  parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold, toolEvidence } from './logic'
 
 const usage = (tokens: number, minutes = 60): SessionUsage => ({
   startedAt: 0, rateLimits: [], context: { tokens, window: 1000000 },
@@ -13,7 +13,8 @@ const defaults = settings({})
 
 test('Eski oturum alanları yok sayılır', () => {
   const legacy = { ...initial, cardKey: 'abcd1234', mode: 'auto', automatic: 1, paused: true, gateDisabled: true, idleSince: 100 }
-  expect(checked(legacy)).toEqual({ ...initial, cardKey: 'abcd1234' })
+  expect(checked(legacy)).toEqual({ ...initial, cardKeys: ['abcd1234'] })
+  expect(checked({ ...legacy, autoNoted: true }).auto).toEqual({ attempts: 1, nextAt: null, last: null })
 })
 
 test('Otomatik mod yalnız açıkça seçilince etkinleşir', () => {
@@ -51,11 +52,11 @@ test('Mod bildirimleri etkin eşiği ve işlemi açıklar', () => {
   expect(messages.en.manualEnabled).toBe('Manual: use the buttons to save a note.')
 })
 
-test('1M pencerede motor özetinden önce 60K pay bırakılır', () => {
+test('1M pencerede motor özetinden önce 40K pay bırakılır', () => {
   const u = usage(0)
   const engine = { window: 1000000, engineAt: 367000 }
   for (const compactAt of [400000, 600000]) {
-    expect(threshold(u, settings({ compactAt }), engine)).toBe(307000)
+    expect(threshold(u, settings({ compactAt }), engine)).toBe(327000)
   }
   expect(threshold(u, settings({ compactAt: 600000 }), { window: 1000000 })).toBe(600000)
   expect(threshold(u, settings({ compactAt: 150000 }), engine)).toBe(150000)
@@ -64,8 +65,8 @@ test('1M pencerede motor özetinden önce 60K pay bırakılır', () => {
 test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
   const u = usage(0)
   expect(maxThreshold(u)).toBe(600000)
-  expect(maxThreshold(u, { window: 400001, engineAt: 367000 })).toBe(240000)
-  expect(maxThreshold(u, { window: 1000000, engineAt: 367000 })).toBe(307000)
+  expect(maxThreshold(u, { window: 400001, engineAt: 367000 })).toBe(327000)
+  expect(maxThreshold(u, { window: 1000000, engineAt: 367000 })).toBe(327000)
 })
 
 test('Ayar varsayılanları ve dil seçimi', () => {
@@ -109,11 +110,11 @@ test('Pencere sıfırsa veya yoksa yapılandırılan eşik geçerli', () => {
   }
 })
 
-test('Motor özetinden önce kart için 60K kalır', () => {
-  const u = usage(200000)
+test('Motor özetinden önce kart için 40K kalır', () => {
+  const u = usage(220000)
   const engine = { window: 400000, engineAt: 260000 }
-  expect(threshold(u, defaults, engine)).toBe(200000)
-  expect(meter(u, defaults, 'tr', engine).row).toContain('/ 200K')
+  expect(threshold(u, defaults, engine)).toBe(220000)
+  expect(meter(u, defaults, 'tr', engine).row).toContain('/ 220K')
 })
 
 test('Şerit yalnız etkin eşiğe bağlıdır', () => {
@@ -123,15 +124,26 @@ test('Şerit yalnız etkin eşiğe bağlıdır', () => {
   }
 })
 
-test('Kart başlığı yalnız bir kez geçmeli ve içeriği değişmeli', () => {
-  const card = '## A\n' + 'x'.repeat(3200)
-  expect(verifyCard(card, card + 'y', '## A').block).toBe(card + 'y')
-  expect(verifyCard(card, card + '\n## B\nYeni', '## A').block).toBeUndefined()
-  expect(verifyCard('', card + '\n## A\nYeni', '## A').block).toBeUndefined()
-  expect(verifyCard('', '## A\n ', '## A').block).toBeUndefined()
-  expect(cardHeading('STOPOVER-CARD: ## A\nSTOPOVER-CARD-READY')).toBe('## A')
-  expect(cardHeading('STOPOVER-CARD: ## A\nSTOPOVER-CARD-READY\nx')).toBeUndefined()
+for (const window of [200000, 400000, 1000000]) {
+  for (const engineAt of [undefined, window - 33000, 90000]) {
+    test('Etkin eşik ve taban / ' + window + ' / ' + engineAt, () => {
+      for (const compactAt of [150000, 250000, 400000, 600000]) {
+        const expected = Math.max(60000, Math.min(compactAt, engineAt ? engineAt - 40000 : window * 0.6))
+        expect(threshold(usage(0), settings({ compactAt }), { window, engineAt })).toBe(expected)
+        expect(threshold(usage(0), settings({ compactAt }), { window, engineAt }, 85000)).toBe(Math.max(125000, expected))
+      }
+    })
+  }
+}
+
+test('Başlık işareti yanıtın sonunda olmayabilir', () => {
+  for (const answer of ['`STOPOVER-CARD: ## A`\n\n`STOPOVER-CARD-READY`  ',
+    '```md\nSTOPOVER-CARD: ## A   \nSTOPOVER-CARD-READY\n```\nTamam.',
+    'STOPOVER-CARD: `## A`\r\nSTOPOVER-CARD-READY. Ek cümle.']) {
+    expect(cardHeading(answer)).toBe('## A')
+  }
   expect(cardHeading('STOPOVER-CARD: ## A\nSTOPOVER-HANDOFF-READY', HANDOFF_READY)).toBe('## A')
+  expect(cardHeading('Kaydedildi.')).toBeUndefined()
 })
 
 test('Yüzde 25 dahil, daha büyük sapma kayda girer', () => {
@@ -200,7 +212,7 @@ test('Masaüstünde bilinen hata durum bilgisi yoksa da yeter, meşgulse yetmez'
   expect(desktopFallback(undefined, Error('other'))).toBe(false)
   expect(desktopFallback('busy', error)).toBe(false)
   expect(desktopFallback('waiting', error)).toBe(false)
-  expect(desktopFallback('idle', Error('other'))).toBe(true)
+  expect(desktopFallback('idle', Error('other'))).toBe(false)
 })
 
 test('Görüntü altı insan kaynağını alır', () => {
@@ -287,45 +299,37 @@ test('Bütün bölümlerde maskeleme mesaj ve komut sınırlarından önce yapı
   expect(text.split('[redacted]')).toHaveLength(7)
 })
 
-test('Kart sona, başa veya araya boş satırla eklenebilir', () => {
-  const before = '## B\nbir\n\n## C\niki\n'
-  const card = '## A\nyeni'
-  for (const after of [before + '\n' + card + '\n', card + '\n\n' + before,
-    '## B  \r\nbir\t\r\n\r\n \r\n' + card + '\n\n## C\niki\n']) {
-    expect(verifyCard(before, after, '## A').block).toBe(card)
-  }
-})
-
-test('BOM ilk kartın başlığını ve sahibini gizlemez', () => {
-  const heading = '## A · custom'
-  const before = '\uFEFF' + heading + '\r\neski\r\n## B\r\nkoru'
-  expect(verifyCard(before, before.replace('eski', 'yeni'), heading).block).toBe(heading + '\r\nyeni')
-  expect(ownedCardKey(before, heading, null, 'abcdefgh')).toBeNull()
-})
-
-test('CRLF ve sondaki boşluklar kart dışındaki metni değiştirmez', () => {
-  const before = '## B  \r\nkoru\t\r\n\r\n## A\r\neski\r\n## C\r\nson  \r\n\r\n'
-  const after = '## B\nkoru\n\n## A\nyeni\n## C\nson'
-  expect(verifyCard(before, after, '## A').block).toBe('## A\nyeni')
-  expect(verifyCard(after, before, '## A').block).toBe('## A\r\neski')
-})
-
-test('2 MiB notta kart doğrulanır ve son bölüm korunur', () => {
-  const before = '## A\neski\n## B\n' + 'abcdefghijklmno\n'.repeat(131072)
-  expect(verifyCard(before, before.replace('eski', 'yeni'), '## A').block).toBe('## A\nyeni')
-})
-
-function verifyEdit(pre: string, post: string, heading: string, knownKey?: string) {
-  return verifyCard(pre, post, heading, knownKey, [{ pre, post }])
+function observe(before: string, after: string, keys = ['abcd1234']) {
+  const window = cardWindow(new Set(sections(before).map(p => p.key)), keys, before, after)
+  return { ...window, ...verifyCard(after, [...keys, ...window.observed.map(p => p.key)], window.observed) }
 }
 
-test('Araç çağrısı başka bölümün metnini, varlığını ve sırasını korumalı', () => {
-  const before = '## B\nbir\n\n## C\niki'
-  const after = '## A\r\nyeni\r\n' + before
-  expect(verifyCard(before, after, '## A').block).toBe('## A\r\nyeni')
-  for (const changed of [after.replace('bir', 'bir!'), after.split('## C')[0]!, '## A\nyeni\n## C\niki\n\n## B\nbir']) {
-    expect(verifyEdit(before, changed, '## A').error).toBe('failed:card-others-changed')
+test('Kart sona, başa veya araya boş satırla eklenebilir', () => {
+  const before = '## B\nbir\n\n## C\niki\n'
+  const card = '## A · demo\nyeni'
+  for (const after of [before + '\n' + card + '\n', card + '\n\n' + before,
+    '## B  \r\nbir\t\r\n\r\n \r\n' + card + '\n\n## C\niki\n']) {
+    const result = observe(before, after)
+    expect(result.others).toEqual([])
+    expect(result.section?.block).toBe(card)
   }
+})
+
+test('BOM, YAML, kod çitleri, CRLF, son boşluk ve aynı anahtarlı kardeş bölüm', () => {
+  const before = '\uFEFF---\n## YAML\nupdated: 1\n---\n## X · demo  \neski\n```md\n## örnek\n```\n## Y · demo\nKoru\n## Önceki oturumlar\nKoru'
+  const after = before.replace('updated: 1', 'updated: 2').replace('eski', 'yeni').replace(/\n/g, '\r\n')
+  const result = observe(before, after, ['demo'])
+  expect(result.section?.block).toBe('## X · demo  \r\nyeni\r\n```md\r\n## örnek\r\n```')
+  expect(result.others).toEqual([])
+  expect(sections(after).map(p => p.heading)).toEqual(['## X · demo', '## Y · demo', '## Önceki oturumlar'])
+  expect(observe(before, after).tier).toBe('snapshot')
+})
+
+test('2 MiB notta son bölüm korunur', () => {
+  const before = '## A · abcd1234\neski\n## B\n' + 'abcdefghijklmno\n'.repeat(131072)
+  const result = observe(before, before.replace('eski', 'yeni'))
+  expect(result.section?.block).toBe('## A · abcd1234\nyeni')
+  expect(result.others).toEqual([])
 })
 
 const ownHeading = '## 2026-12-16 12:00 · A · abcd1234'
@@ -334,34 +338,103 @@ const peerCard = '## 2026-12-16 11:00 · B · 44f2bcda\nB1\n'
 const intro = '---\nupdated: 2026-12-16\n---\n# Not\nGiriş\n\n'
 const history = '## Önceki oturumlar\nKoru'
 
-test('Diğer oturum aynı anahtarla başlığını ve içeriğini güncelleyebilir', () => {
-  const before = ownHeading + '\nA1\n' + peerCard
-  const after = ownCard + peerCard.replace('11:00 · B', '12:01 · Yeni etiket').replace('B1', 'B2')
-  expect(verifyCard(before, after, ownHeading).block).toBe(ownCard.trimEnd())
+for (const source of ['id', 'küme', 'yeni', 'araç', 'kanıtsız']) {
+  for (const edit of ['korundu', 'saat', 'anahtar', 'ayraç yok']) {
+    test('Sahiplik / ' + source + ' / ' + edit, () => {
+      const key = source === 'id' ? 'abcd1234' : 'cd66ff27'
+      const original = '## 12:00 · Proje · ' + key + '\nEski'
+      const before = source === 'yeni' ? '' : original
+      const keys = ['abcd1234']
+      if (source === 'küme') keys.push(key)
+      if (source === 'araç') keys.push(...changes('', original).addedOrEdited.map(p => p.key))
+      const heading = edit === 'ayraç yok' ? '## Proje' : edit === 'anahtar' ? '## 12:00 · Proje · yeni'
+        : '## ' + (edit === 'saat' ? '12:01' : '12:00') + ' · Proje · ' + key
+      const result = observe(before, heading + '\nYeni', keys)
+      const valid = edit !== 'ayraç yok' && source !== 'kanıtsız'
+      expect(result.tier).toBe(valid ? 'verified' : 'snapshot')
+      expect(result.section?.block).toBe(valid ? heading + '\nYeni' : undefined)
+    })
+  }
+}
+
+test('İki araçta gövde ve saat düzeltmesi, işaretsiz seçim ve başlık ipucu', () => {
+  const before = ownCard + peerCard
+  const keys = ['abcd1234', '44f2bcda']
+  const middle = before.replace('A2', 'A3')
+  const after = middle.replace('12:00', '12:01').replace('B1', 'B2')
+  const observed = [...observe(before, middle, keys).observed, ...observe(middle, after, keys).observed]
+  expect(verifyCard(after, keys, observed).section?.body).toBe('B2')
+  expect(verifyCard(after, keys, observed, ownHeading.replace('12:00', '12:01') + '  ').section?.body).toBe('A3')
+  expect(verifyCard('', keys, observed).tier).toBe('snapshot')
+  expect(verifyCard(ownCard, keys, []).tier).toBe('previous')
+  expect(verifyCard(ownHeading + '\n ', keys, []).tier).toBe('snapshot')
 })
 
-test('Başka oturumun kartı silinemez veya farklı anahtarla değiştirilemez', () => {
-  const before = intro + peerCard + history
-  for (const replacement of ['', peerCard.replace('44f2bcda', 'cafe1234')]) {
-    const after = intro + ownCard + replacement + history
-    expect(verifyEdit(before, after, ownHeading).error).toBe('failed:card-others-changed')
-    expect(verifyCard(before, after, ownHeading, undefined, []).block).toBe(ownCard.trimEnd())
+test('Komşu bölümün anahtarı, gövdesi ve arşive taşınması', () => {
+  for (const neighbor of [peerCard, '## Arşiv · abcdefgh\nKoru\n', history, '# Ek\nKoru\n']) {
+    const before = intro + ownCard + neighbor
+    for (const other of ['', neighbor.replace(/B1|Koru/, 'Yeni')]) {
+      const after = intro + ownCard.replace('A2', 'A3') + other
+      expect(foreignParts(before, after, ['abcd1234'])).toEqual([neighbor.split('\n')[0]])
+      const result = observe(before, after)
+      expect(result.others).toContain(neighbor.split('\n')[0])
+      expect(result.section?.body).toBe('A3')
+    }
+  }
+  expect(foreignParts(intro, intro.replace('Giriş', 'Yeni'), [])).toEqual(['# Not'])
+  expect(foreignParts(ownCard, ownCard + peerCard, ['abcd1234'])).toEqual([])
+  expect(observe(ownCard + peerCard, peerCard + ownCard).others).toEqual([])
+  expect(observe(ownCard, ownCard + '## Önceki oturumlar\nKoru').others).toEqual(['## Önceki oturumlar'])
+})
+
+test('Edit, MultiEdit ve Write sonucu önceden hesaplanır', () => {
+  const edit = { old_string: 'bir', new_string: '$&', replace_all: true }
+  expect(previewEdit('bir bir', 'Edit', edit)).toBe('$& $&')
+  expect(previewEdit('bir', 'MultiEdit', { edits: [edit, { old_string: '$&', new_string: 'iki' }] })).toBe('iki')
+  expect(previewEdit('bir', 'Write', { content: 'iki' })).toBe('iki')
+  expect(previewEdit('iki', 'Edit', edit)).toBeUndefined()
+  expect(previewEdit('bir', 'NotebookEdit', edit)).toBeUndefined()
+})
+
+test('Edit önizlemesi kıvrık tırnakları ve CRLF satırlarını eşleştirir', () => {
+  const from = `A'nın "notu"`
+  const edit = { old_string: from + '\nBitti', new_string: from + '\nYeni\nSatır' }
+  const before = 'Başlık\r\nA’nın „notu‟\r\nBitti\r\nSon'
+  expect(previewEdit(before, 'Edit', edit)).toBe(`Başlık\r\n${from}\r\nYeni\r\nSatır\r\nSon`)
+  expect(previewEdit('‘A’ ‚B‛ “C” „D‟', 'Edit', {
+    old_string: `'A' 'B' "C" "D"`, new_string: 'Yeni',
+  })).toBe('Yeni')
+})
+
+test('Edit önizlemesi belirsiz normalleştirmeyi reddeder ve birebir eşleşmeyi önce dener', () => {
+  const edit = { old_string: `A'nın`, new_string: 'Yeni' }
+  expect(previewEdit('A’nın A‚nın', 'Edit', edit)).toBeUndefined()
+  expect(previewEdit('A’nın A‚nın', 'Edit', { ...edit, replace_all: true })).toBe('Yeni Yeni')
+  expect(previewEdit(`A’nın A'nın`, 'Edit', edit)).toBe('A’nın Yeni')
+  expect(previewEdit('a\r\na\r\na', 'Edit', { old_string: 'a\na', new_string: 'b' })).toBeUndefined()
+})
+
+test('MultiEdit kanıtı son beklenen blokla sınırlıdır, aynı başlık farklı gövdeyi kanıtlamaz', () => {
+  const expected = previewEdit(intro, 'MultiEdit', { edits: [
+    { old_string: 'Giriş', new_string: 'Giriş\n' + ownCard }, { old_string: 'A2', new_string: 'A3' },
+  ] })!
+  expect(expected).toContain('A3')
+  for (const body of ['A2', 'A3', 'A4']) {
+    const post = expected.replace('A3', body) + peerCard
+    const accepts = toolEvidence(intro, post, { expected })
+    const { observed } = cardWindow(new Set(), [], intro, post, accepts)
+    expect(observed.map(p => p.body)).toEqual(body === 'A3' ? ['A3'] : [])
+    expect(verifyCard(post, [], observed, ownHeading).tier).toBe(body === 'A3' ? 'verified' : 'snapshot')
   }
 })
 
-test('Eşzamanlı kart eklenirken giriş ve anahtarsız bölümler korunur', () => {
-  for (const part of [history, '# Ek · 44f2bcda\nKoru', '## Arşiv · abcdefgh\nKoru', '## Eski · abcd1234\nKoru']) {
-    const after = intro + ownCard + peerCard + part.replace('Koru', 'Değişti')
-    expect(verifyEdit(intro + part, after, ownHeading).error).toBe('failed:card-others-changed')
-  }
-  expect(verifyEdit(intro, intro.replace('Giriş', '') + ownCard + peerCard, ownHeading).error).toBe('failed:card-others-changed')
-})
-
-test('Yeni kart en üste eklenirken diğer oturumların sırası değişebilir', () => {
-  const third = '## 2026-12-16 10:00 · C · 12ab-345\nC1\n'
-  const before = intro + peerCard + third + history
-  const after = intro + ownCard + third + peerCard + history
-  expect(verifyCard(before, after, ownHeading).block).toBe(ownCard.trimEnd())
+test('Belirsiz Bash eklemelerinde ipucu yalnız tek bir bölümü seçebilir', () => {
+  const after = ownCard + ownCard.replace('A2', 'A3') + peerCard
+  const accepts = toolEvidence('', after, { command: 'note-edit abcd1234 44f2bcda' })
+  const { observed } = cardWindow(new Set(), [], '', after, accepts)
+  expect(verifyCard(after, [], observed).tier).toBe('snapshot')
+  expect(verifyCard(after, [], observed, ownHeading).tier).toBe('snapshot')
+  expect(verifyCard(after, [], observed, peerCard.split('\n')[0]).section?.body).toBe('B1')
 })
 
 test('Son okumada yalnız doğrulanan kart korunmalı', () => {
@@ -374,31 +447,11 @@ test('Son okumada yalnız doğrulanan kart korunmalı', () => {
   expect(recheckCard(intro + peerCard, block)).toBe('failed:card')
 })
 
-test('Karttan sonraki # Ek silinemez', () => {
-  const before = '## A\neski\n# Ek\nkoru'
-  const updated = '## A\nyeni\n### Ayrıntı\nbilgi'
-  expect(verifyEdit(before, updated, '## A').error).toBe('failed:card-others-changed')
-  expect(verifyCard(before, updated + '\n# Ek\nkoru', '## A').block).toBe(updated)
-})
-
-test('İlk yabancı başlık sahiplenilemez, yeni proje anahtarı kaydedilebilir', () => {
-  const foreign = '## A · custom'
-  const own = '## B · abcd1234'
-  const id = 'abcd1234-5678'
-  expect(ownedCardKey(foreign, foreign, null, id)).toBeNull()
-  expect(ownedCardKey(own, own, null, id)).toBe('abcd1234')
-  expect(ownedCardKey(own, foreign, null, id)).toBe('custom')
-  expect(ownedCardKey(foreign, foreign, 'custom', id)).toBe('custom')
-  expect(ownedCardKey(foreign, own, 'custom', id)).toBeNull()
-})
-
-test('Eski anahtarlı bölüm yoksa proje protokolünün yeni anahtarı kabul edilir', () => {
-  const id = '1bdcee80-4854'
-  const before = '## 2026-12-17 02:02 · Paket · 5cbbc879\n- eski\n\n## 2026-12-16 · Başka · 0ff9aa05'
-  const updated = '## 2026-12-17 02:06 · Paket · 5cbbc879'
-  expect(ownedCardKey(before, updated, '1bdcee80', id)).toBe('5cbbc879')
-  expect(ownedCardKey(before, '## 2026-12-16 · Başka · 0ff9aa05', '1bdcee80', id)).toBeNull()
-  expect(ownedCardKey('## X · 1bdcee80\n' + before, updated, '1bdcee80', id)).toBeNull()
+test('Karttan sonraki # Ek korunur, alt başlık karta dahildir', () => {
+  const before = ownCard + '# Ek\nkoru'
+  const updated = ownCard + '### Ayrıntı\nbilgi'
+  expect(observe(before, updated).others).toEqual(['# Ek'])
+  expect(observe(before, updated + '\n# Ek\nkoru').section?.block).toBe(updated)
 })
 
 test('Composer isteği korunur, özet satırları elenir', () => {
@@ -458,11 +511,10 @@ test('JSON parola ve anahtar değerleri boşluksuz da maskelenir', () => {
   expect(text).toContain('{"password":[redacted],"api_key": [redacted],"token":[redacted],"ok":"koru"}')
 })
 
-test('Kayıtlı anahtar saati değişen başlığı tanır, yalnız başlığı değiştirmek yetmez', () => {
+test('Saat değişimi yalnız kayıtlı anahtar için geçerli', () => {
   const before = '## 12:10 · demo\neski\n## Other\nkoru'
-  const heading = '## 12:20 · demo'
   const after = before.replace('12:10', '12:20')
-  expect(verifyCard(before, after, heading, 'demo').error).toBe('failed:card')
-  expect(verifyEdit(before, after.replace('eski', 'yeni'), heading, 'demo').block).toBe(heading + '\nyeni')
-  expect(verifyEdit(before, after.replace('eski', 'yeni'), heading).error).toBe('failed:card-others-changed')
+  expect(observe(before, after, ['demo']).tier).toBe('verified')
+  expect(observe(before, after).tier).toBe('snapshot')
+  expect(changes(before, after).addedOrEdited).toEqual([])
 })
