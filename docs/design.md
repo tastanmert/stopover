@@ -1,4 +1,4 @@
-# Stopover 1.1.2 design
+# Stopover 1.1.3 design
 
 Stopover saves a session note on request. Claude Code handles idle compaction. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
 
@@ -35,12 +35,12 @@ Claude Code can skip a plugin's own hooks on re-entry. Stopover depends on `stop
 
 ### 1. Banner (AbovePrompt)
 
-At or above the effective threshold the row shows `Context 312K / 250K` or `Bağlam 312K / 250K`. While idle it offers Save and compact and Save, new session. Hide dismisses the row until the next threshold crossing. Sending a regular message also dismisses it. With `meter` set to `always`, a plain row and Settings remain visible below the threshold or after dismissal. The row stays hidden immediately after compaction.
+At or above the effective threshold the row shows `Context 312K / 250K · past the alert limit` or `Bağlam 312K / 250K · uyarı sınırı geçildi`. While idle it offers Compact & continue and Start fresh. Hide dismisses the row until the next threshold crossing. Sending a regular message also dismisses it. With `meter` set to `always`, a plain row and Settings remain visible below the threshold or after dismissal. The row stays hidden immediately after compaction.
 
 Settings toggles the panel for this session. Each available row after the main row shows the next item.
 
 1. Limit offers 150K, 250K, 400K and 600K. The saved limit is selected. Dimmed presets show the model's maximum when pressed.
-2. Save note only appears while idle.
+2. Just save a note appears while idle.
 3. Recent shows up to three outcomes with local times, newest first. Counts appear when both token measurements are available. The panel caches the list for 30 seconds and invalidates it on each log write.
 
 Stopover finds its `compactAt` row by key and provider in `$.config.list()` and writes the listed key with `$.config.set()`. A refusal leaves the value in place and displays the reason. A successful write can reload the plugin. The panel state, background shell IDs and pending confirmation live in session memory across reloads. The first activation to claim the confirmation shows it once.
@@ -50,7 +50,7 @@ Only the card key, post-compaction flag and pending reminder persist in the tran
 ### 2. Commands
 
 - `/stopover` shows context size and the effective limit, followed by the note path and up to five recent entries with local dates and times.
-- `/stopover-note` and Save note only start a `note` job. Stopover checks ownership and verifies the card, stores the `cardKey` and logs `saved:note`. It skips the snapshot and leaves the conversation open. A background shell can keep running.
+- `/stopover-note` and Just save a note start a `note` job. Stopover checks ownership and verifies the card, stores the `cardKey` and logs `saved:note`. It skips the snapshot and leaves the conversation open. A background shell can keep running.
 - `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) writes and verifies the card, then compacts the session.
 - `/stopover-handoff` normally writes the card following the project's closing protocol. After verification, it runs `/clear`. It runs only when a person typed it: in the terminal, over Remote Control, or in an Agent SDK host such as the desktop app. Task notifications, schedules, other sessions and plugins get `cancelled`.
 
@@ -72,9 +72,9 @@ Stopover submits the card prompt with `$.prompt.submit({ text, consent })`. The 
 
 | Action | English | Turkish |
 |---|---|---|
-| Save note only | `Stopover: saving the session note.` | `Stopover: oturum notunu kaydediyorum.` |
-| Save and compact | `Stopover: saving the note, then compacting.` | `Stopover: notu kaydedip sohbeti özetliyorum.` |
-| Save, new session | `Stopover: saving the note, then starting a new session.` | `Stopover: notu kaydedip yeni oturuma geçiyorum.` |
+| Just save a note | `Stopover: saving a session note.` | `Stopover: oturum notu alınıyor.` |
+| Compact & continue | `Stopover: saving a note first, then compacting.` | `Stopover: önce not alınıyor, sonra sohbet özetlenecek.` |
+| Start fresh | `Stopover: saving a note first, then starting a fresh session.` | `Stopover: önce not alınıyor, sonra yeni oturum açılacak.` |
 
 Before submitting the card prompt, Stopover calls `armPrompt({ text, context })`. The relay adds the instruction only if `origin.kind === 'plugin'`, `origin.name === 'stopover'`, and the text matches the pending card prompt. If the relay is absent, Stopover makes the same check in its own `prompt.submit` hook. After `next({ ...e, context: [...(e.context ?? []), talimat] })` returns, Stopover marks the prompt as `injected` if the returned `context` contains the instruction (`talimat`). If the hook fails to run or the instruction is removed, Stopover appends the instruction to the card prompt text, resubmits it once, and logs `card:inline`. If the user has pressed Enter and cancelled the card in the meantime, `drop` stops the delayed card prompt.
 
@@ -97,7 +97,7 @@ Once Stopover verifies the card, it checks only that the current session's secti
 
 Stopover recognizes a UTF-8 BOM before the first heading. It ignores differences between CRLF and LF, trailing whitespace on lines, and blank lines at the end of the file when checking for content changes. Those differences alone do not count as a card update. If token counts matching `\d+(\.\d+)?\s?[KkMm]` in the card differ from the measured count by more than 25%, the card remains valid and Stopover logs `card:numbers-mismatch`.
 
-### 4. Save and compact
+### 4. Compact & continue
 
 Stopover writes and verifies a snapshot before submitting the card prompt. The filename ends in `-manual.md` so an engine snapshot taken in the same millisecond has its own path. Once the card passes verification, Stopover rechecks the snapshot and note. It includes the verified block, snapshot and transcript path in the summarizer instructions, along with any focus the user supplied. It calls `$.session.compact({ instructions })` and records `compacted:summarizer` on success.
 
@@ -109,7 +109,7 @@ The snapshot uses the last 4 MiB of the transcript and fits in 24,000 characters
 
 For `auto` and unmarked `manual` events, Stopover reads the transcript and prepares a snapshot in memory. It then passes the event unchanged to `next(e)`. Only after successful compaction does it write the snapshot to `~/.claude/stopover/snapshots/<session>/<zaman>.md` and add this hidden reminder to the next user message. "This session was compacted. Snapshot: `<path>`. Handoff note: `<path>`. Full transcript: `<path>`. Read them before guessing a missing detail." Stopover passes `precompute` straight to `next(e)`.
 
-When the engine compacts during a card turn in the same session, Stopover keeps the card and verifies the answer as usual. Handoff continues to `/clear`. Save note only still logs `saved:note`. Save and compact skips the snapshot recheck and logs `saved:engine-compacted` once the card passes verification. If the card already passed and the summary is pending or queued, Stopover cancels the pending work and reports the same outcome. Late callbacks cannot log a second outcome.
+When the engine compacts during a card turn in the same session, Stopover keeps the card and verifies the answer as usual. Handoff continues to `/clear`. Just save a note still logs `saved:note`. Compact & continue skips the snapshot recheck and logs `saved:engine-compacted` once the card passes verification. If the card already passed and the summary is pending or queued, Stopover cancels the pending work and reports the same outcome. Late callbacks cannot log a second outcome.
 
 ### 6. Audit log
 

@@ -1,4 +1,4 @@
-# Stopover 1.1.2
+# Stopover 1.1.3
 
 ## User actions
 
@@ -6,9 +6,9 @@ Only a button or command starts an attempt. The threshold controls the status ro
 
 | Command | Button | Log kind | Success |
 | --- | --- | --- | --- |
-| `/stopover-note` | Save note only | `note` | `saved:note` |
-| `/stopover-compact [focus]` | Save and compact | `manual` | `compacted:summarizer` or `saved:engine-compacted` |
-| `/stopover-handoff` | Save, new session | `handoff` | `cleared` |
+| `/stopover-note` | Just save a note | `note` | `saved:note` |
+| `/stopover-compact [focus]` | Compact & continue | `manual` | `compacted:summarizer` or `saved:engine-compacted` |
+| `/stopover-handoff` | Start fresh | `handoff` | `cleared` |
 
 `/stopover` displays status and up to five recent entries. The panel shows up to three outcomes. Both omit `started`.
 
@@ -16,7 +16,7 @@ Only a button or command starts an attempt. The threshold controls the status ro
 
 - Verify the heading and changed section on disk before acting. A normal handoff requires `STOPOVER-HANDOFF-READY`. Other card turns require `STOPOVER-CARD-READY`.
 - Pass engine compactions through unchanged. For successful main-session auto and unmarked manual compactions, save a snapshot and attach a reminder to the next user message. Record `compacted` with kind `official` separately.
-- If the engine compacts during a card turn, finish verification. Handoff still clears the session, and note-only still saves. Save and compact reports `saved:engine-compacted` without a second summary. If verification already finished, cancel the outstanding summary and invalidate any desktop queue marker.
+- If the engine compacts during a card turn, finish verification. Handoff still clears the session, and note-only still saves. Compact & continue reports `saved:engine-compacted` without a second summary. If verification already finished, cancel the outstanding summary and invalidate any desktop queue marker.
 - With a cold cache, reuse the section only if its body changed during the last answered main turn and the block still matches on disk. Require a known key and a unique section in the same session and file. Otherwise submit a normal card prompt.
 - Recheck the block before each `/clear`. Bind the reminder only to a different session ID reported with source `clear` within two minutes. The ID change alone does not close the attempt.
 

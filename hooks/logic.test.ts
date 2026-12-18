@@ -74,7 +74,7 @@ test('Motor özetinden önce kart için 60K kalır', () => {
 test('Şerit yalnız etkin eşiğe bağlıdır', () => {
   for (const left of [0, 12]) {
     expect(meter(usage(249999, left), defaults, 'tr').row).toBeNull()
-    expect(meter(usage(312000, left), defaults, 'tr').row).toBe('Bağlam 312K / 250K')
+    expect(meter(usage(312000, left), defaults, 'tr').row).toBe('Bağlam 312K / 250K · uyarı sınırı geçildi')
   }
 })
 

@@ -548,9 +548,11 @@ async function alreadyCompacted($: EngineInterface, app: Stopover) {
   await refresh($)
 }
 
-async function official($: EngineInterface, app: Stopover, result: SessionCompacted, capture?: Capture) {
+async function official($: EngineInterface, app: Stopover, result: SessionCompacted, capture?: Capture, auto = false) {
   const id = await $.session.id()
   const waiting = app.pendingCompact ?? app.queued
+  // Tell the user about a compaction they did not ask for, unless a Stopover job reports it instead.
+  const quiet = !auto || app.card?.id === id || waiting?.card.id === id
   if (app.card?.id === id) app.card.engineCompacted = true
   else if (waiting?.card.id === id) await alreadyCompacted($, app)
   else await cancel($, app, 'skipped:engine-compacted')
@@ -563,6 +565,9 @@ async function official($: EngineInterface, app: Stopover, result: SessionCompac
         '. Full transcript: ' + capture.transcript + '. Read them before guessing a missing detail.'
     }
   } catch (error) { debug($, 'snapshot', error) }
+  if (!quiet && typeof result.tokensBefore === 'number' && typeof result.tokensAfter === 'number') {
+    $.ui.toast(messages[app.language].autoCompacted(tokens(result.tokensBefore), tokens(result.tokensAfter), reminder !== null))
+  }
   await change($, id, s => ({ ...s, afterCompact: true, reminder }))
   await refreshEngine($, app, id)
   await audit($, app, { id, kind: 'official' }, 'compacted', result)
@@ -840,7 +845,7 @@ export const register: Register = (on, options) => {
     try { capture = await snapshot($, await $.session.id()) } catch (error) { debug($, 'snapshot', error) }
     const result = await next(e)
     if (result.skip === undefined) {
-      try { await official($, app, result, capture) } catch (error) { debug($, 'official', error) }
+      try { await official($, app, result, capture, e.trigger === 'auto') } catch (error) { debug($, 'official', error) }
     }
     return result
   })

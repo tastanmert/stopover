@@ -1,4 +1,4 @@
-# Stopover 1.1.2
+# Stopover 1.1.3
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -41,7 +41,7 @@ claude plugin install stopover@stopover
 
 ## Using the status row
 
-At the limit, choose **Save and compact** or **Save, new session**. **Hide** dismisses the row until the context crosses the limit again.
+At the limit, choose **Compact & continue** or **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, a short notice shows the before and after sizes and whether a backup copy was saved.
 
 Open **Settings** to save the note on its own or change the limit for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **Recent** shows the last three actions with their local times. Choose **Settings** again to close the panel.
 
@@ -154,19 +154,24 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 
 MIT. See [LICENSE](LICENSE).
 
+## 1.1.3
+
+- Clearer wording on buttons, notices and history. Compact & continue, Start fresh and Just save a note say what happens; the row says when the context is past the alert limit; skipped entries name the reason.
+- When Claude Code compacts automatically, a notice shows the sizes and whether a backup copy was saved.
+
 ## 1.1.2
 
 - Context, Limit and Recent share one label column, so their values line up. Buttons stay on the right.
 
 ## 1.1.1
 
-- The settings panel puts the limit presets and Save note only on one row. Narrow views keep two rows.
+- The settings panel puts the limit presets and Just save a note on one row. Narrow views keep two rows.
 
 ## 1.1.0
 
 - Removed automatic mode and the tool gate. Stopover acts when you choose a button or run a command.
 - Removed Relay's direct compaction path. Stopover now uses Claude Code's summarizer.
-- If Claude Code compacts while the note is being written, handoff still runs and Save and compact skips a second summary.
+- If Claude Code compacts while the note is being written, handoff still runs and Compact & continue skips a second summary.
 - Every attempt writes a `started` entry before work begins. Recent activity hides those entries.
 - With a cold cache, handoff can reuse a fresh note without a model turn.
 - Removed the cold-cache cost warning.

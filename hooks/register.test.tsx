@@ -201,7 +201,7 @@ test('Kart metni ve gizli talimat', async ($, on) => {
   d.measure(300000)
   await command($, 'stopover-compact', 'son test')
   await d.clock.settle()
-  expect(d.prompts).toEqual(['Stopover: notu kaydedip sohbeti özetliyorum.'])
+  expect(d.prompts).toEqual(['Stopover: önce not alınıyor, sonra sohbet özetlenecek.'])
   expect(d.file).toBe('')
   const p = await $.prompt.submit({ text: d.prompts[0]!, origin: plugin, wait: false, context: ['old'] })
   expect(p.context?.[0]).toBe('old')
@@ -335,6 +335,7 @@ for (const trigger of ['auto', 'precompute', 'manual'] as const) {
         '. Handoff note: ' + note + '. Full transcript: ' + d.transcript + '. Read them before guessing a missing detail.'])
       expect((await send($, 'again')).context).toBeUndefined()
     }
+    expect(d.toasts).toEqual(trigger === 'auto' ? ['Claude Code sohbeti otomatik özetledi (300K → 30K). Yedek kopya alındı.'] : [])
   })
 }
 
@@ -364,7 +365,7 @@ for (const language of ['tr', 'en'] as const) {
     d.file = '## Other\nUnrelated'
     await command($, 'stopover-handoff')
     await d.clock.settle()
-    const text = language === 'en' ? 'Stopover: saving the note, then starting a new session.' : 'Stopover: notu kaydedip yeni oturuma geçiyorum.'
+    const text = language === 'en' ? 'Stopover: saving a note first, then starting a fresh session.' : 'Stopover: önce not alınıyor, sonra yeni oturum açılacak.'
     expect(d.prompts).toEqual([text])
     const result = await $.prompt.submit({ text, origin: plugin, wait: false })
     expect(result.context?.[0]).toContain('closing protocol')
@@ -430,7 +431,7 @@ test('Özel yol, dilin İngilizceye düşmesi ve yalnız eşleşen istem', { opt
   expect(d.commands).toEqual(['stopover', 'stopover-compact', 'stopover-handoff', 'stopover-note'])
   await command($, 'stopover-compact')
   await d.clock.settle()
-  const text = 'Stopover: saving the note, then compacting.'
+  const text = 'Stopover: saving a note first, then compacting.'
   expect(d.prompts).toEqual([text])
   expect((await $.prompt.submit({ text, origin: { ...plugin, name: 'other' }, wait: false })).context).toBeUndefined()
   expect((await $.prompt.submit({ text: text + 'x', origin: plugin, wait: false })).context).toBeUndefined()
@@ -459,8 +460,8 @@ for (const surface of ['desktop', 'terminal', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...panel, surface })
     expect((await ui.find({ key: 'settings' }))?.text).toBe('Ayarlar')
     await ui.press({ key: 'settings' })
-    expect((await ui.find({ type: 'Text', text: 'Sınır' }))?.props.dimColor).toBe(true)
-    for (const text of ['150K', '250K', '400K', '600K', 'Sadece notu kaydet']) {
+    expect((await ui.find({ type: 'Text', text: 'Uyarı' }))?.props.dimColor).toBe(true)
+    for (const text of ['150K', '250K', '400K', '600K', 'Sadece not al']) {
       expect(await ui.find({ type: 'Button', text })).toBeDefined()
     }
     expect(await ui.findAll({ type: 'Button' })).toHaveLength(6)
@@ -487,14 +488,14 @@ for (const maxRows of [1, 2, 3, 4]) {
     expect(!!await ui.find({ key: 'threshold-600000' })).toBe(maxRows >= 2)
     expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 2)
     const text = await shown(ui)
-    for (const result of [' özetlendi ', 'card:inline', 'unknown-code']) expect(text).not.toContain(result)
+    for (const result of ['not alındı, özetlendi', 'card:inline', 'unknown-code']) expect(text).not.toContain(result)
     const time = new Date('2026-12-17T01:30:00Z').toTimeString().slice(0, 5)
-    for (const result of ['yeni oturuma geçildi', 'otomatik özet', 'Claude Code özetledi']) {
+    for (const result of ['not alındı, yeni oturum açıldı', 'otomatik özetlendi', 'Claude Code otomatik özetledi']) {
       expect(text.includes(time + ' ' + result + ' 288K → 44K')).toBe(maxRows >= 3)
     }
-    expect(text.includes('Son ' + time + ' yeni oturuma geçildi')).toBe(maxRows >= 3)
+    expect(text.includes('Geçmiş ' + time + ' not alındı, yeni oturum açıldı')).toBe(maxRows >= 3)
     const details = (await command($, 'stopover')).text
-    expect(details).toContain('Claude Code özetledi 288K → 44K')
+    expect(details).toContain('Claude Code otomatik özetledi 288K → 44K')
     expect(details).toContain('card:inline')
     await ui.unmount()
   })
@@ -511,9 +512,9 @@ for (const surface of ['mobile', 'vscode', 'terminal'] as const) {
     for (const maxRows of [2, 3, 4, 5]) {
       await ui.redraw({ ...props, maxRows })
       expect(await ui.find({ key: 'threshold-600000' })).toBeDefined()
-      expect(await ui.find({ type: 'Text', text: 'Sınır' })).toBeDefined()
+      expect(await ui.find({ type: 'Text', text: 'Uyarı' })).toBeDefined()
       expect(!!await ui.find({ key: 'note' })).toBe(maxRows >= 3)
-      expect((await shown(ui)).includes('not kaydedildi')).toBe(maxRows >= 4)
+      expect((await shown(ui)).includes('not alındı')).toBe(maxRows >= 4)
     }
     await ui.unmount()
   })
@@ -526,19 +527,19 @@ test('Son işlemler otuz saniye önbellekte kalır, yeni kayıt hemen görünür
   d.disk.set(logPath, JSON.stringify({ at: 0, kind: 'manual', result: 'skipped:busy' }))
   const ui = await $.ui.mount(panel)
   await ui.press({ key: 'settings' })
-  expect(await shown(ui)).toContain('işlem atlandı')
+  expect(await shown(ui)).toContain('yapılmadı')
   d.disk.set(logPath, JSON.stringify({ at: 1, kind: 'note', result: 'failed:card' }))
   await d.clock.advance(29_999)
   await ui.redraw()
-  expect(await shown(ui)).toContain('işlem atlandı')
+  expect(await shown(ui)).toContain('yapılmadı')
   expect(d.logReads).toBe(1)
   await d.clock.advance(1)
   await ui.redraw()
-  expect(await shown(ui)).toContain('not kaydedilemedi')
+  expect(await shown(ui)).toContain('not alınamadı')
   expect(d.logReads).toBe(2)
   await ui.press({ key: 'note' })
   await completeCard($, d)
-  expect(await shown(ui)).toContain('not kaydedildi')
+  expect(await shown(ui)).toContain('not alındı')
   await ui.unmount()
 })
 
@@ -570,7 +571,7 @@ test('Bash bildirimi kabuğu çizimden sonra bir kez düşürür', async ($, on)
   await d.clock.settle()
   await ui.redraw()
   await d.clock.settle()
-  expect((await command($, 'stopover-handoff')).text).toContain('Arka planda komut')
+  expect((await command($, 'stopover-handoff')).text).toContain('Arka planda bir komut')
   await ui.redraw({ ...props, task: { ...props.task, id: 'shell2' } })
   await d.clock.settle()
   await command($, 'stopover-handoff')
@@ -658,7 +659,7 @@ test('Eşik kaydında yeniden kayıt kabuğu, paneli ve Türkçe bildirimi korur
   expect([...values.values()].some(v => (v.value as { shells?: string[] })?.shells?.includes('b1'))).toBe(true)
   await second('ui.render', panel)
   expect(commands).toHaveLength(8)
-  expect(toasts).toEqual(['Sınır 150K yapıldı (tüm oturumlar)'])
+  expect(toasts).toEqual(['Bağlam 150K olunca uyaracağım (tüm oturumlar)'])
 })
 
 test('Panel listelenen anahtarla eşiği kaydeder', { options: { meter: 'always' } }, async ($, on) => {
@@ -671,7 +672,7 @@ test('Panel listelenen anahtarla eşiği kaydeder', { options: { meter: 'always'
   await ui.press({ key: 'settings' })
   await ui.press({ key: 'threshold-400000' })
   expect(writes).toEqual([{ key: 'stopover.compactAt', value: 400000 }])
-  expect(d.toasts).toContain('Sınır 400K yapıldı (tüm oturumlar)')
+  expect(d.toasts).toContain('Bağlam 400K olunca uyaracağım (tüm oturumlar)')
   expect((await command($, 'stopover')).text).toContain('/ 400K')
   expect((await ui.find({ key: 'threshold-400000' }))?.props.variant).toBe('primary')
   await ui.unmount()
@@ -690,7 +691,7 @@ test('Panel pencereyi aşan eşiği ve reddedilen ayarı uygulamaz', async ($, o
   expect((await ui.find({ key: 'threshold-400000' }))?.props.dimColor).toBe(true)
   await ui.press({ key: 'threshold-400000' })
   expect(writes).toEqual([])
-  expect(d.toasts).toContain('Bu modelde sınır en fazla 240K')
+  expect(d.toasts).toContain('Bu model en fazla 240K alıyor')
   await ui.press({ key: 'threshold-150000' })
   expect(writes).toHaveLength(1)
   expect(d.toasts).toContain('Kilitli')
@@ -709,14 +710,14 @@ test('Yeni eşik bağlamı aşsa da panel kayıt sonrasında açık kalır', asy
   expect((await ui.find({ key: 'threshold-400000' }))?.props.variant).toBe('primary')
   await start($)
   await ui.redraw()
-  expect(d.toasts).toEqual(['Sınır 400K yapıldı (tüm oturumlar)'])
+  expect(d.toasts).toEqual(['Bağlam 400K olunca uyaracağım (tüm oturumlar)'])
   await ui.press({ key: 'settings' })
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(0)
   await ui.unmount()
 })
 
 for (const from of ['panel', 'command']) {
-  test('Sadece notu kaydet kartı doğrular / ' + from, withRelay, async ($, on) => {
+  test('Sadece not al kartı doğrular / ' + from, withRelay, async ($, on) => {
     const d = engine(on, $)
     const changes = sessionChanges(on)
     await start($)
@@ -726,7 +727,7 @@ for (const from of ['panel', 'command']) {
     if (from === 'panel') await ui.press({ key: 'note' })
     else await command($, 'stopover-note')
     await completeCard($, d)
-    expect(d.prompts).toEqual(['Stopover: oturum notunu kaydediyorum.'])
+    expect(d.prompts).toEqual(['Stopover: oturum notu alınıyor.'])
     expect(d.contexts[0]?.[0]).toContain('STOPOVER-CARD-READY')
     expect(/handoff|closing|compact/i.test(d.contexts[0]?.[0] ?? '')).toBe(false)
     expect(changes.at(-1)?.cardKey).toBe('abcd1234')
@@ -734,8 +735,8 @@ for (const from of ['panel', 'command']) {
     expect(d.compacts).toEqual([])
     expect(d.clears).toEqual([])
     expect(d.records().map(r => [r.kind, r.result])).toEqual([['note', 'started'], ['note', 'saved:note']])
-    expect(d.toasts).toContain('Not kaydedildi, sohbet olduğu gibi duruyor.')
-    expect(await shown(ui)).toContain('not kaydedildi')
+    expect(d.toasts).toContain('Not alındı, sohbet olduğu gibi duruyor.')
+    expect(await shown(ui)).toContain('not alındı')
     await ui.unmount()
   })
 }
@@ -756,7 +757,7 @@ test('Kabuk varken not yazılır, doğrulamadan sonra meşgul oturum ve taslak k
   await completeCard($, d)
   expect(changes.at(-1)?.cardKey).toBe('abcd1234')
   expect(d.records().map(r => r.result)).toEqual(['started', 'saved:note'])
-  expect((await command($, 'stopover-compact')).text).toContain('Arka planda komut')
+  expect((await command($, 'stopover-compact')).text).toContain('Arka planda bir komut')
   expect(d.compacts).toEqual([])
   expect(d.clears).toEqual([])
 })
@@ -792,13 +793,13 @@ test('Always eşik üstünde düğmeleri, vazgeçince sade satırı gösterir', 
   await start($)
   d.measure(270000)
   const ui = await $.ui.mount(site)
-  expect(await shown(ui)).toBe('Context 270K / 250K')
+  expect(await shown(ui)).toBe('Context 270K / 250K · past the alert limit')
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(4)
-  for (const [key, label] of Object.entries({ compact: 'Save and compact', handoff: 'Save, new session', dismiss: 'Hide', settings: 'Settings' })) {
+  for (const [key, label] of Object.entries({ compact: 'Compact & continue', handoff: 'Start fresh', dismiss: 'Hide', settings: 'Settings' })) {
     expect((await ui.find({ type: 'Button', key }))?.text).toBe(label)
   }
   await ui.press({ key: 'dismiss' })
-  expect(await shown(ui)).toBe('Context 270K / 250K')
+  expect(await shown(ui)).toBe('Context 270K / 250K · past the alert limit')
   expect(await ui.findAll({ type: 'Button' })).toHaveLength(1)
   await ui.unmount()
 })
@@ -810,7 +811,7 @@ for (const surface of ['desktop', 'terminal', 'vscode'] as const) {
     d.measure(270000)
     await finish($)
     const ui = await $.ui.mount({ ...site, surface })
-    expect(await shown(ui)).toBe('Bağlam 270K / 250K')
+    expect(await shown(ui)).toBe('Bağlam 270K / 250K · uyarı sınırı geçildi')
     expect(await ui.findAll({ type: 'Button' })).toHaveLength(4)
     await ui.press({ key: 'dismiss' })
     expect(await shown(ui)).toBe('')
@@ -823,7 +824,7 @@ for (const surface of ['desktop', 'terminal', 'vscode'] as const) {
     d.u.context.tokens = 270000
     d.u.promptCache!.isWarm = false
     await ui.redraw()
-    expect(await shown(ui)).toBe('Bağlam 270K / 250K')
+    expect(await shown(ui)).toBe('Bağlam 270K / 250K · uyarı sınırı geçildi')
     expect(await ui.findAll({ type: 'Button' })).toHaveLength(4)
     await ui.unmount()
   })
@@ -865,7 +866,7 @@ test('Sürüm çakışmasını tekrar dener, günlük 2000 satır ve durum son 5
   const report = (await command($, 'stopover')).text
   expect(report).not.toContain('özetlendi 95K → 1K')
   for (const n of [96, 97, 98, 99]) expect(report).toContain('özetlendi ' + n + 'K → 1K')
-  expect(report).toContain('Claude Code özetledi 300K → 30K')
+  expect(report).toContain('Claude Code otomatik özetledi 300K → 30K')
 })
 
 for (const [status, desktop] of [
@@ -984,7 +985,7 @@ for (const kind of ['compact', 'handoff']) {
     await finish($, kind === 'compact' ? verified() : handedOff)
     await d.clock.settle()
     expect(d.records().at(-1).result).toBe('failed:card-others-changed')
-    expect(d.toasts).toEqual(['Not kaydedilemedi, sohbet değişmedi.'])
+    expect(d.toasts).toEqual(['Not alınamadı, sohbete dokunulmadı.'])
     expect(d.compacts).toEqual([])
     expect(d.clears).toEqual([])
   })
@@ -1252,7 +1253,7 @@ test('iCloud yer tutucusu varsa özel not yeniden oluşturulmaz', { options: { h
   await d.clock.settle()
   expect(d.prompts).toEqual([])
   expect(d.records().at(-1).result).toBe('failed:card-read')
-  expect(d.toasts).toEqual(['Not kaydedilemedi, sohbet değişmedi.'])
+  expect(d.toasts).toEqual(['Not alınamadı, sohbete dokunulmadı.'])
   expect(d.compacts).toEqual([])
 })
 
@@ -1301,7 +1302,7 @@ for (const changed of [false, true]) {
     await d.clock.settle()
     expect(d.compacts).toHaveLength(changed ? 0 : 1)
     expect(d.records().at(-1).result).toBe(changed ? 'failed:card-others-changed' : 'compacted:summarizer')
-    if (changed) expect(d.toasts).toEqual(['Not kaydedilemedi, sohbet değişmedi.'])
+    if (changed) expect(d.toasts).toEqual(['Not alınamadı, sohbete dokunulmadı.'])
   })
 }
 
@@ -1320,7 +1321,7 @@ for (const cause of ['izin', 'doğrulama', 'iCloud']) {
     } else expect(d.prompts).toEqual([])
     if (cause === 'iCloud') expect(d.file).toBeUndefined()
     expect(d.records().at(-1).result).toContain('failed:')
-    expect(d.toasts).toEqual(['Not kaydedilemedi, sohbet değişmedi.'])
+    expect(d.toasts).toEqual(['Not alınamadı, sohbete dokunulmadı.'])
     expect(d.compacts).toEqual([])
   })
 }
@@ -1466,7 +1467,7 @@ test('Odaktan kopyalanan işaretler değişmemiş kartı doğrulamaz', async ($,
   await start($)
   await command($, 'stopover-compact', focus)
   await d.clock.settle()
-  expect(d.prompts).toEqual(['Stopover: notu kaydedip sohbeti özetliyorum.'])
+  expect(d.prompts).toEqual(['Stopover: önce not alınıyor, sonra sohbet özetlenecek.'])
   await $.turn.start({ text: d.prompts[0]!, turnId: 't1' })
   d.file = heading + '\nEski\nKart'
   await finish($, focus)
@@ -1554,7 +1555,7 @@ for (const kind of ['handoff', 'manual', 'note'] as const) {
     } else {
       expect(d.clears).toEqual([])
       expect((await send($, 'devam')).context?.[0]).toContain('Snapshot:')
-      if (kind === 'manual') expect(d.toasts).toEqual(['Not kaydedildi, sohbet zaten özetlendi.'])
+      if (kind === 'manual') expect(d.toasts).toEqual(['Not alındı. Claude Code bu arada sohbeti kendisi özetledi.'])
     }
     const result = kind === 'manual' ? 'saved:engine-compacted' : kind === 'note' ? 'saved:note' : 'cleared'
     expect(d.records().map(r => [r.kind, r.result])).toEqual([[kind, 'started'], ['official', 'compacted'], [kind, result]])
@@ -1589,7 +1590,7 @@ for (const queued of [false, true]) {
       }
       expect(d.compacts.map(e => e.trigger)).toEqual(['auto'])
       expect(d.records().filter(r => r.kind === 'manual').map(r => r.result)).toEqual(['started', 'saved:engine-compacted'])
-      expect(d.toasts).toEqual(['Note saved; the conversation was already compacted.'])
+      expect(d.toasts).toEqual(['Note saved. Claude Code compacted the conversation in the meantime.'])
     })
 }
 
@@ -1649,7 +1650,7 @@ for (const state of ['taze', 'değişmedi', 'sonraki yanıt', 'sonradan değişt
       expect(d.records().filter(r => r.kind === 'handoff').map(r => r.result)).toEqual(['started', 'card:reused', 'cleared'])
     } else {
       expect(d.clears).toEqual([])
-      expect(d.prompts).toEqual(['Stopover: notu kaydedip yeni oturuma geçiyorum.'])
+      expect(d.prompts).toEqual(['Stopover: önce not alınıyor, sonra yeni oturum açılacak.'])
     }
   })
 }
@@ -1682,7 +1683,7 @@ test('Başlangıçlar geçmişte yer kaplamaz', async ($, on) => {
   const ui = await $.ui.mount(panel)
   await ui.press({ key: 'settings' })
   for (const text of [await shown(ui), (await command($, 'stopover')).text]) {
-    expect(text).toContain('not kaydedildi')
+    expect(text).toContain('not alındı')
     expect(text).not.toContain('started')
   }
   await ui.unmount()
