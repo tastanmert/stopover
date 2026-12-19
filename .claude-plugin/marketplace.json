@@ -8,11 +8,13 @@
   "plugins": [
     {
       "name": "stopover",
-      "source": "./"
+      "source": "./",
+      "version": "1.5.0"
     },
     {
       "name": "stopover-relay",
-      "source": "./relay"
+      "source": "./relay",
+      "version": "1.5.0"
     }
   ]
 }

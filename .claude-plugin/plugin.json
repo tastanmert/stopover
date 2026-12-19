@@ -1,6 +1,6 @@
 {
   "name": "stopover",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Compacts Claude Code conversations with a session note or backup and verifies the note before clearing.",
   "author": {
     "name": "tastanmert",
@@ -27,8 +27,8 @@
     "compactAt": {
       "type": "number",
       "title": "Compaction threshold",
-      "description": "Requested alert limit in tokens. Stopover adjusts it to the engine threshold and the size of the last summary.",
-      "default": 250000
+      "description": "Requested alert limit in tokens. 0 = automatic: Stopover picks the threshold from this session's base context, growth and model price.",
+      "default": 0
     },
     "mode": {
       "type": "string",

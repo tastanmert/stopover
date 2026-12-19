@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 import { messages } from './i18n'
-import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, cardWindow, changes, foreignParts, previewEdit, sections, HANDOFF_READY, maxThreshold, meter, MINUTE, mismatch,
+import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, cardWindow, changes, foreignParts, previewEdit, sections, HANDOFF_READY, cacheReadRate, maxThreshold, meter, MINUTE, mismatch,
   parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold, toolEvidence } from './logic'
 
 const usage = (tokens: number, minutes = 60): SessionUsage => ({
@@ -70,10 +70,10 @@ test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
 })
 
 test('Ayar varsayılanları ve dil seçimi', () => {
-  expect(defaults).toEqual({ meter: 'threshold', mode: 'manual', compactAt: 250000, language: 'auto', handoffFile: '' })
+  expect(defaults).toEqual({ meter: 'threshold', mode: 'manual', compactAt: 0, autoThreshold: true, language: 'auto', handoffFile: '' })
   const config = { meter: 'always', mode: 'auto', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
-  expect(settings(config)).toEqual(config)
-  expect(settings({ compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual(defaults)
+  expect(settings(config)).toEqual({ ...config, autoThreshold: false })
+  expect(settings({ compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual({ ...settings({ compactAt: 250000 }), invalidHandoffFile: true })
   for (const v of ['tr', 'TR', 'Turkish', 'TURKISH', 'TÜRKÇE', ' Türkçe ']) expect(detectLanguage(v)).toBe('tr')
   for (const v of ['en', 'unknown', null, 1]) expect(detectLanguage(v)).toBe('en')
 })
@@ -91,8 +91,9 @@ test('Not yolu mutlak olmalı veya ev dizininden başlamalı', () => {
   }
 })
 
-test('Eşik pozitif ve güvenli tam sayı olmalı', () => {
-  for (const compactAt of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '9007199254740992', '1.5', '0', '12abc']) {
+test('Sıfır otomatik eşiği seçer, elle eşik pozitif ve güvenli tam sayıdır', () => {
+  for (const compactAt of [0, '0']) expect(settings({ compactAt })).toEqual(defaults)
+  for (const compactAt of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '9007199254740992', '1.5', '12abc']) {
     expect(settings({ compactAt }).compactAt).toBe(250000)
   }
   expect(settings({ compactAt: '250000' }).compactAt).toBe(250000)
@@ -119,8 +120,8 @@ test('Motor özetinden önce kart için 40K kalır', () => {
 
 test('Şerit yalnız etkin eşiğe bağlıdır', () => {
   for (const left of [0, 12]) {
-    expect(meter(usage(249999, left), defaults, 'tr').row).toBeNull()
-    expect(meter(usage(312000, left), defaults, 'tr').row).toBe('Bağlam 312K / 250K · uyarı sınırı geçildi')
+    expect(meter(usage(249999, left), settings({ compactAt: 250000 }), 'tr').row).toBeNull()
+    expect(meter(usage(312000, left), settings({ compactAt: 250000 }), 'tr').row).toBe('Bağlam 312K / 250K · uyarı sınırı geçildi')
   }
 })
 
@@ -320,8 +321,8 @@ test('BOM, YAML, kod çitleri, CRLF, son boşluk ve aynı anahtarlı kardeş bö
   const after = before.replace('updated: 1', 'updated: 2').replace('eski', 'yeni').replace(/\n/g, '\r\n')
   const result = observe(before, after, ['demo'])
   expect(result.section?.block).toBe('## X · demo  \r\nyeni\r\n```md\r\n## örnek\r\n```')
-  expect(result.others).toEqual([])
-  expect(sections(after).map(p => p.heading)).toEqual(['## X · demo', '## Y · demo', '## Önceki oturumlar'])
+  expect(result.others).toEqual(['(intro)'])
+  expect(sections(after).map(p => p.heading)).toEqual(['', '## X · demo', '## Y · demo', '## Önceki oturumlar'])
   expect(observe(before, after).tier).toBe('snapshot')
 })
 
@@ -517,4 +518,41 @@ test('Saat değişimi yalnız kayıtlı anahtar için geçerli', () => {
   expect(observe(before, after, ['demo']).tier).toBe('verified')
   expect(observe(before, after).tier).toBe('snapshot')
   expect(changes(before, after).addedOrEdited).toEqual([])
+})
+
+test('Cache okuma oranını model sürümü belirler', () => {
+  for (const name of ['claude-fable-5-1', 'Fable 5.2', 'mythos-5-2', 'Mythos 5.1']) expect(cacheReadRate(name)).toBe(0.025)
+  for (const name of ['claude-opus-5-5[1m]', 'Sonnet 5.5']) expect(cacheReadRate(name)).toBe(0.05)
+  for (const name of ['Fable 5', 'mythos-5-11', 'opus-4-8', 'haiku-5-5', '']) expect(cacheReadRate(name)).toBe(0.1)
+})
+
+// revised_threshold in stopover_sim.py, converted from thousands to tokens.
+for (const [model, ttl, base, gain, calls, window, expected] of [
+  ['claude-opus-5-5', '1h', 70000, 22000, 10, 1000000, 153004.39032701417],
+  ['Opus 4.8', '5m', 70000, 11000, 10, 1000000, 125000],
+  ['Fable 5.2', '1h', 70000, 30000, 10, 1000000, 166281.37184368825],
+  ['Haiku 5.5', '5m', 30000, 0, 0, 1000000, 85000],
+  ['claude-haiku-5-5', '1h', 70000, 0, 0, 1000000, 95000],
+  ['Haiku 5.5', '5m', 150000, 0, 0, 1000000, 214704.40904960586],
+  ['Opus 5.5', '1h', 150000, 0, 0, 200000, Infinity],
+] as const) {
+  test('Simülasyon eşiği / ' + model + ' / ' + ttl + ' / ' + base, () => {
+    const u = usage(base + gain)
+    u.promptCache!.ttl = ttl
+    const result = threshold(u, defaults, { model, window, engineAt: window - 33000 }, 0,
+      { ...initial, firstContext: base, contextCalls: calls })
+    if (expected === Infinity) expect(result).toBe(Infinity)
+    else expect(Math.abs(result - expected)).toBeLessThan(0.00001)
+  })
+}
+
+test('Özet sonrası ölçüm, sınırlar ve bilinmeyen süre', () => {
+  const state = { ...initial, firstContext: 50000, compactContext: 160000, contextCalls: 3 }
+  const u = usage(166600)
+  delete u.promptCache
+  expect(Math.abs(threshold(u, defaults, undefined, 0, state) - 253301.82618379325)).toBeLessThan(0.00001)
+  expect(threshold(u, defaults, undefined, 300000, state)).toBe(340000)
+  expect(threshold(u, defaults, undefined, 0, { ...state, pendingLimit: 500000 })).toBe(500000)
+  expect(threshold(usage(900000), defaults)).toBe(500000)
+  expect(threshold(u, settings({ compactAt: 600000 }), undefined, 0, state)).toBe(600000)
 })

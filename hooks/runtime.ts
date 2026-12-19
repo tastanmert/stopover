@@ -34,10 +34,13 @@ export type Card = Job & {
   reusedKey?: string
   others: Set<string>
   warning?: string
+  overwrites?: string
   beforePath?: string
   text: string
   instruction: string
   relay: boolean
+  submitted?: boolean
+  cancelled?: boolean
   injected: boolean
   inline: boolean
   turnId?: string
@@ -51,7 +54,8 @@ export type CompactRequest = {
   running?: boolean
   retryDeadline?: number
   cancelled?: string
-  timer?: Timer
+  externalCompacts: number
+  retry?: { at: number; index: number; timer?: Timer }
 }
 export type Stopover = {
   config: Settings
@@ -59,17 +63,23 @@ export type Stopover = {
   engine?: { id: string; expiresAt: number; limits: Promise<EngineLimits | undefined> }
   generation: number
   ready?: Promise<void>
+  reminderReady?: Promise<void>
   recent?: { expiresAt: number; rows: Promise<string> }
+  nextSweep?: number
   tools: number
   autoTimer?: Timer
   idleTimer?: Timer
-  handoff?: { waiting?: boolean; attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
+  handoff?: { targetId?: string; waiting?: boolean; attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
   preparing?: Attempt
   card?: Card
   interrupted?: string
   pendingCompact?: CompactRequest
   queued?: CompactRequest & { mark: string; timer: Timer }
   note?: { path: string; version: number; size: number; mtimeMs: number; text: string }
+  resumedId?: string
+  answeredId?: string
+  measuredTurn?: string
+  contextStep?: { turnId: string; input: number; model: string; calls: number }
   turn?: { turnId: string; fresh?: Stopover['freshCard'] }
   freshCard?: { id: string; turnId: string; path: string; block: string; key: string }
   dismissed?: boolean

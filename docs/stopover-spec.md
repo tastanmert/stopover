@@ -1,8 +1,8 @@
-# Stopover 1.4.0
+# Stopover 1.5.0
 
 ## User actions
 
-In Manual mode (default), a button or command starts each attempt. The alert limit defaults to 250K tokens, subject to the [engine limits](design.md#internal-constants). Settings saves the mode and limit for all sessions.
+In Manual mode (default), a button or command starts each attempt. The alert limit defaults to Auto. The [threshold calculation](design.md#internal-constants) uses measured context and is capped by the engine limits. Settings also offers fixed limits. Settings saves the mode and limit for all sessions.
 
 | Command | Button | Log kind | Success |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@ In Manual mode (default), a button or command starts each attempt. The alert lim
 | `/stopover-compact [focus]` | Compact & continue | `manual` | `compacted:summarizer` or `saved:engine-compacted` |
 | `/stopover-handoff` | Start fresh | `handoff` | `cleared` |
 
-`/stopover` displays status, mode and up to five recent entries. The panel shows up to three outcomes when there is room below Mode. Both omit `started`.
+`/stopover` displays status, mode and up to five recent entries. The panel shows up to three outcomes when there is room below Mode. Both omit `started` and show measured post-compaction context when available. Older entries use the original summary count.
 
 ## Automatic notes and compaction
 
@@ -20,9 +20,9 @@ Evaluate Auto at session start or load, on switching to Auto and after main turn
 | Trigger | Condition | Initial wait |
 | --- | --- | --- |
 | `limit` | At or above the effective limit after an answer or initialization | 3 seconds |
-| `idle` | At least 200K tokens and below the effective limit | 45 minutes |
+| `idle` | At least 200K tokens and halfway from base to limit, below the limit | 45 minutes from the last model response |
 
-Refresh the window and engine limit before starting. Use the lower of the requested limit and `engineAt - 40000`. When the engine limit is unknown use 60% of the window as the cap. Keep a floor of `max(60000, lastCompactAfter + 40000)`. Leave the job to the engine if this exceeds its own limit.
+Pause Auto while waiting for a post-compaction measurement. Require a warm cache before the first answer after startup or load. Check for an explicitly cold or expired cache when scheduling, before launching and immediately before submitting. Refresh the window and engine limit before starting. Cap Auto and fixed limits at `engineAt - 40000`, or 60% of the window if the engine limit is unknown. Auto also caps the limit at 500K. If the base is measured and the [calculated floor](design.md#internal-constants) cannot fit, leave compaction to Claude Code and notify the user once per session. Fixed limits keep a floor of `max(60000, lastCompactAfter + 40000)`. Leave a fixed-limit job to the engine if its floor exceeds the engine limit.
 
 Cancel the wait on typing, human submission or a new main turn. Require idle status, an empty composer and no running tool. Background shells block only handoff. Retry temporary blocks twice at five-minute intervals. After the card turn, poll a busy session after delays of 250 ms, 1 second, 3 seconds and 10 seconds.
 
@@ -31,17 +31,17 @@ Persist `auto` as `{ attempts, nextAt, last }` or null. Retry failed jobs after 
 ## Card and session boundaries
 
 - Compare notes up to 4 MiB only during main-agent calls targeting the note. Only successful writes count. For Edit, MultiEdit and Write, require each changed block to match the predicted edit. For Bash, require the command to mention the filename and the section heading or its eight-character key.
-- Outside card turns, learn keys of newly written sections or changed bodies. If several keys change together, accept only previously owned keys. During a card turn, accept the session ID prefix and stored keys. Save a new key only after verifying the selected block on disk.
-- Parse headings outside YAML and code fences. A heading in the reply must match exactly one eligible change still on disk. If it fails to match, verification fails. Without a hint, take the last eligible change, excluding new keys added together in one call.
+- Outside card turns, reuse only sections with the session ID prefix or an already verified key. During a card turn, accept the session ID prefix and stored keys. Save a new key only after verifying the selected block on disk.
+- Parse headings outside YAML and code fences. A heading in the reply must match exactly one eligible change still on disk. If it fails to match, verification fails. For note saves and compaction without a hint, take the last eligible change, excluding new keys added together in one call.
 - Reject Write on a shared note. Deny a predictable Edit or MultiEdit that would overwrite another section. For changes observed after a call, preserve the pre-turn note and warn on the next message. Never write back to the shared file.
 - Prefer the session ID prefix for unchanged sections, followed by the last verified key and then other owned keys. At 95% full, skip the card turn for compaction. Without a card, compact from the snapshot. If it fails, try masked session messages, then keep the summary instructions and any available card or transcript path.
-- Reuse the last answer's verified update for Auto or cold-cache handoff. Recheck before every `/clear`. If verification fails, leave the session open. Preserve the paths and any owned card for ten minutes, including after `failed:clear`. Bind only on a different session ID with source `clear`.
+- Reuse the last answer's verified update for Auto or cold-cache handoff. Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Recheck the unique matching heading and block before every `/clear`. If verification fails, leave the session open. Preserve the paths and any owned card for ten minutes, including after `failed:clear`. Bind only when the source session clears into a different ID. Cancel on resume or fork.
 - Retry transient compaction errors after 5 seconds, 30 seconds and 2 minutes without another card turn. Stop polling for a free session after ten minutes. Show a skip reason and stop. Requeue an expired desktop marker once. Record success if Claude finishes while the user types.
-- Pass `auto`, `precompute` and unmarked `manual` through unchanged. On successful engine compaction, save a snapshot and attach a reminder. Preserve existing reminders if the save fails. If Claude compacts first, avoid a second summary.
+- Pass `auto`, `precompute` and unmarked `manual` through unchanged. On successful engine compaction, save a snapshot and attach a reminder. Keep the note path even if the save fails. If Claude compacts first, avoid a second summary.
 
 ## Log results
 
-Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript` or `messages`, or `none` if both failed. Intermediate events do not close an attempt.
+Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript` or `messages`, or `none` if both failed. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
 
 | Result | Meaning |
 | --- | --- |

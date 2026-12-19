@@ -13,19 +13,26 @@ export type Settings = {
   meter: 'threshold' | 'always'
   mode: 'manual' | 'auto'
   compactAt: number
+  autoThreshold: boolean
   handoffFile: string
+  invalidHandoffFile?: boolean
 }
 
 export function settings(options: PluginOptions): Settings {
   const { meter, mode, language, compactAt, handoffFile } = options
-  const path = typeof handoffFile === 'string' ? handoffFile.trim() : ''
+  const raw = typeof handoffFile === 'string' ? handoffFile : ''
+  const path = raw.trim()
+  const valid = /^(?:\/|[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$))/.test(path) && !/[\r\n]/.test(raw)
   const limit = typeof compactAt === 'string' && /^\d+$/.test(compactAt.trim()) ? Number(compactAt) : compactAt
+  const requested = typeof limit === 'number' && Number.isSafeInteger(limit) && limit >= 0 ? limit : compactAt === undefined ? 0 : 250000
   return {
     meter: meter === 'always' ? meter : 'threshold',
     mode: mode === 'auto' ? 'auto' : 'manual',
     language: language === 'en' || language === 'tr' ? language : 'auto',
-    compactAt: typeof limit === 'number' && Number.isSafeInteger(limit) && limit > 0 ? limit : 250000,
-    handoffFile: /^(?:\/|[A-Za-z]:[\\/]|\\\\|~(?:[\\/]|$))/.test(path) && !/[\r\n]/.test(path) ? path : '',
+    compactAt: requested,
+    autoThreshold: requested === 0,
+    handoffFile: valid ? path : '',
+    ...(raw && !valid ? { invalidHandoffFile: true } : {}),
   }
 }
 
@@ -45,7 +52,12 @@ export function checked(s: Partial<StopoverSession> & { cardKey?: string | null;
   const auto = s.auto ?? (s.autoNoted ? { attempts: 1, nextAt: null, last: null } : null)
   return { cardKeys: [...cardKeys], afterCompact: s.afterCompact, auto, reminder: s.reminder,
     lastVerifiedKey: s.lastVerifiedKey && cardKeys.has(s.lastVerifiedKey) ? s.lastVerifiedKey : undefined,
-    cardInterruptedAt: s.cardInterruptedAt, lastCompactAfter: s.lastCompactAfter ?? 0 }
+    cardInterruptedAt: s.cardInterruptedAt, lastCompactAfter: s.lastCompactAfter ?? 0,
+    firstContext: s.firstContext, compactContext: s.compactContext, contextCalls: s.contextCalls,
+    contextModel: s.contextModel, awaitingContext: s.awaitingContext, pendingContext: s.pendingContext,
+    contextUpdates: s.contextUpdates ?? (s.pendingContext && s.pendingContextValue !== undefined
+      ? [{ attempt: s.pendingContext, value: s.pendingContextValue }] : undefined),
+    pendingLimit: s.pendingLimit, baseWarned: s.baseWarned, noRoomWarned: s.noRoomWarned }
 }
 
 export function orderedKeys(id: string, state: StopoverSession) {
@@ -66,12 +78,12 @@ export function desktopFallback(status: SessionState['status'] | undefined, erro
     /compaction here runs inside a turn|Desktop compaction unavailable/i.test(String(error))
 }
 
-export function warm(u: SessionUsage, now: number) {
+export function coldCache(u: SessionUsage, now: number) {
   const cache = u.promptCache
-  return cache?.isWarm === true && cache.expiresAt !== undefined && now < cache.expiresAt
+  return cache?.isWarm === false || (cache?.expiresAt !== undefined && cache.expiresAt < now)
 }
 
-export type EngineLimits = { window: number; engineAt?: number }
+export type EngineLimits = { window: number; engineAt?: number; model?: string; base?: number }
 
 export function maxThreshold(u: SessionUsage | undefined, engine?: EngineLimits) {
   const window = engine?.window ?? u?.context.window ?? 0
@@ -79,17 +91,55 @@ export function maxThreshold(u: SessionUsage | undefined, engine?: EngineLimits)
   return engine?.engineAt === undefined ? limit : engine.engineAt - 40000
 }
 
-export function threshold(u: SessionUsage | undefined, s: Settings, engine?: EngineLimits, lastCompactAfter = 0) {
-  return Math.max(60000, lastCompactAfter + 40000, Math.min(s.compactAt, maxThreshold(u, engine)))
+export function cacheReadRate(model: string) {
+  if (/(?:^|[^a-z0-9])(?:fable|mythos)[ _-]*5[.-][12](?![a-z0-9])/i.test(model)) return 0.025
+  if (/(?:^|[^a-z0-9])(?:opus|sonnet)[ _-]*5[.-]5(?![a-z0-9])/i.test(model)) return 0.05
+  return 0.1
 }
 
-export function meter(u: SessionUsage, s: Settings, language: Language, engine?: EngineLimits, lastCompactAfter = 0) {
+export function contextBase(context?: StopoverSession, engine?: EngineLimits, tokens = 150000) {
+  return context?.compactContext ?? context?.firstContext ?? engine?.base ?? Math.min(tokens, 150000)
+}
+
+export function threshold(u: SessionUsage | undefined, s: Settings, engine?: EngineLimits,
+    lastCompactAfter = 0, context?: StopoverSession) {
+  const maximum = maxThreshold(u, engine)
+  const floor = Math.max(60000, lastCompactAfter + 40000, context?.pendingLimit ?? 0)
+  if (!s.autoThreshold) return Math.max(floor, Math.min(s.compactAt, maximum))
+
+  const base = contextBase(context, engine, u?.context.tokens)
+  const reset = context?.compactContext ?? base + 15000
+  const model = context?.contextModel ?? u?.context.breakdown?.model ?? engine?.model ?? ''
+  const cap = Math.min(maximum, 500000)
+  // Haiku 5.5 charges 5x for the entire request above 100K. In the high band
+  // the common multiplier cancels out of the cost ratio.
+  if (/(?:^|[^a-z0-9])haiku[ _-]*5[.-]5(?![a-z0-9])/i.test(model)) {
+    const target = Math.min(cap, reset + 10000 <= 85000 ? 85000 : 95000)
+    if (Math.max(base + 5000, reset + 10000) <= target) return target
+  }
+  const minimum = Math.max(floor, base + 40000, reset + 40000)
+  if (minimum > cap) {
+    const measured = context?.compactContext ?? context?.firstContext ?? engine?.base
+    return measured === undefined && floor <= cap ? cap : Infinity
+  }
+  const growth = (16 * 2200 + Math.max(0, (u?.context.tokens ?? base) - base)) / (16 + (context?.contextCalls ?? 0))
+  const short = u?.promptCache?.ttl === '5m'
+  const write = short ? 1.25 : 2
+  const cold = short ? 0.15 : 0.05
+  const read = cacheReadRate(model)
+  const effective = read + cold * (write - read)
+  const overhead = 65000 + 2 * read * reset + (1 - cold) * (write - read) * reset
+  return Math.min(cap, Math.max(minimum, base + Math.sqrt(2 * overhead * growth / effective)))
+}
+
+export function meter(u: SessionUsage, s: Settings, language: Language, engine?: EngineLimits, lastCompactAfter = 0, context?: StopoverSession) {
   const n = u.context.tokens
-  const limit = threshold(u, s, engine, lastCompactAfter)
+  const limit = threshold(u, s, engine, lastCompactAfter, context)
   const over = n !== undefined && n >= limit
-  const suffix = over ? ' · ' + messages[language].over : ''
-  const value = (n === undefined ? '?' : tokens(n)) + ' / ' + tokens(limit) + suffix
-  const text = messages[language].context(n === undefined ? '?' : tokens(n), tokens(limit)) + suffix
+  const label = Number.isFinite(limit) ? tokens(limit) : 'Claude Code'
+  const suffix = (s.autoThreshold ? messages[language].automaticSuffix : '') + (over ? ' · ' + messages[language].over : '')
+  const value = (n === undefined ? '?' : tokens(n)) + ' / ' + label + suffix
+  const text = messages[language].context(n === undefined ? '?' : tokens(n), label) + suffix
   return { text, value, row: over ? text : null }
 }
 
@@ -100,29 +150,37 @@ export const SUMMARY = `Preserve, in this order:
 4. Open problems: failing tests by name, exact error messages, what is red or green.
 5. Approaches tried and ruled out, each with the reason.
 6. The exact next step.
+7. Put the current session handoff card at the end of the summary verbatim. If the card is marked as earlier, use it only as background.
 Drop raw tool output, resolved debugging, and file contents that can be re-read from disk.`
 export const CARD_READY = 'STOPOVER-CARD-READY'
 export const HANDOFF_READY = 'STOPOVER-HANDOFF-READY'
 
-export function cardPrompt(path: string, id: string, n: number | undefined, limit: number, kind: Job['kind'], focus?: string) {
+export function cardPrompt(path: string, id: string, n: number | undefined, limit: number, kind: Job['kind'], now: number, focus?: string) {
+  const date = new Date(now)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+    ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
   return (kind === 'note'
     ? "Update only this session's section in the note at " + path + ". Follow the project's session card format if it has one. "
+    : kind === 'manual'
+    ? "Update this session's section in the handoff note at " + path + ". Do not write a receipt or update any other file. Follow only the project's session card format if it has one. "
     : "Update this session's section in the handoff note at " + path + ". If the project's own instructions define a session card or closing protocol, follow it. ") +
-    'Otherwise use a section headed `## <YYYY-MM-DD HH:MM> · <short label> · ' + id.slice(0, 8) +
+    'Otherwise use a section headed `## ' + stamp + ' · <short label> · ' + id.slice(0, 8) +
     '` with: what was done, what is open, the next step, ruled-out approaches, the last working command. Replace only this session\'s section and leave every other part of the file unchanged. ' +
     "Update an existing section in place. Unless the project protocol says otherwise, put a new section immediately before the first `## ` heading in the file. If there is no `## ` heading, append it to the end of the file. " +
     'Unless that protocol says otherwise, use the Read and Edit (or Write) tools for the note, not shell commands. ' +
-    'Take the date and time for the heading from the system clock, for example with `date "+%Y-%m-%d %H:%M"`. ' +
-    'Measured now: context ' + (n ?? 'unknown') + ' tokens, threshold ' + limit + '. Use these numbers if you mention size. ' +
+    'Local time: ' + stamp + '. ' +
+    'Measured now: context ' + (n ?? 'unknown') + ' tokens, threshold ' + (Number.isFinite(limit) ? Math.ceil(limit) : 'Claude Code') + '. Use these numbers if you mention size. ' +
     (focus ? 'Keep in focus: ' + focus + '\n' : '') +
-    'Read the section back from disk to verify. Do nothing else. ' +
+    'Do nothing else. ' +
     "Reply with one short sentence in the user's language, then the two lines: `STOPOVER-CARD: <exact heading line>` and `" +
-    (kind === 'handoff' ? HANDOFF_READY : CARD_READY) + '`. Only send these lines after verification.'
+    (kind === 'handoff' ? HANDOFF_READY : CARD_READY) + '`. Send these lines after saving the section.'
 }
 
 export function cardHeading(answer: string, marker = CARD_READY) {
   const lines = answer.split(/\r?\n/).map(line => line.trim().replace(/^`+|`+$/g, '').trim())
-  const end = lines.findLastIndex(line => line.startsWith(marker))
+  const end = lines.findLastIndex(line => line === marker || line.startsWith(marker + '.'))
+  if (marker === HANDOFF_READY && end < 0) return
   return lines.slice(0, end < 0 ? lines.length : end).reverse()
     .map(line => /^STOPOVER-CARD:\s*`*(## .+?)`*$/.exec(line)?.[1]?.trimEnd()).find(Boolean)
 }
@@ -131,8 +189,14 @@ export type Section = { heading: string; key: string; block: string; body: strin
 export type Candidate = Section & { needsHint?: boolean }
 
 export function sections(text: string): Section[] {
-  text = text.replace(/^\uFEFF/, '').replace(/^---[ \t]*\r?\n[\s\S]*?^(?:---|\.\.\.)[ \t]*\r?$/m, (yaml, at) => at === 0 ? '' : yaml)
+  text = text.replace(/^\uFEFF/, '')
+  const yaml = /^---[ \t]*\r?\n[\s\S]*?^(?:---|\.\.\.)[ \t]*\r?$/m.exec(text)
   const result: Section[] = []
+  if (yaml?.index === 0) {
+    const block = yaml[0].trimEnd()
+    result.push({ heading: '', key: '', block, body: block })
+    text = text.slice(yaml[0].length)
+  }
   let fence = ''
   let start = 0
   let heading = ''
@@ -298,12 +362,14 @@ export function sessionCard(text: string, key: string) {
 
 export function verifyCard(text: string, keys: string[], observed: Candidate[], hint?: string) {
   // A new key is provisional until its observed block wins verification on disk.
-  const disk = sections(text).filter(p => p.body && p.key)
+  const parts = sections(text)
+  const disk = parts.filter(p => p.body && p.key)
   let verified: Section | undefined
   if (hint !== undefined) {
-    const matching = disk.filter(p => p.heading === hint.trimEnd() &&
-      observed.some(change => sameNote(p.block, change.block)))
-    if (matching.length === 1) verified = matching[0]
+    const matching = parts.filter(p => p.heading === hint.trimEnd())
+    const part = matching[0]
+    if (matching.length === 1 && part?.body && part.key &&
+        observed.some(change => sameNote(part.block, change.block))) verified = part
   } else {
     for (let i = observed.length - 1; i >= 0 && !verified; i--) {
       const change = observed[i]!
@@ -328,16 +394,17 @@ export function mismatch(card: string, measured?: number) {
   return false
 }
 
-export function instructions(focus: string | undefined, card: string, capture: { path: string; transcript: string; text: string }) {
+export function instructions(focus: string | undefined, card: string, capture: { path: string; transcript: string; text: string }, previous = false, note = '') {
+  card = limit(card, 12000, '[truncated, full card in ' + note + ']')
   return (focus ? focus + '\n\n' : '') + SUMMARY +
-    (card ? '\n\nSession handoff card:\n' + card : '') +
+    (card ? '\n\n' + (previous ? 'Earlier card, may be outdated; the snapshot below is newer.' : 'Session handoff card:') + '\n' + card : '') +
     (capture.path ? '\n\nVerbatim state snapshot (newest first, saved at ' + capture.path + '):\n' + capture.text : '') +
     (capture.transcript ? '\n\nFull transcript: ' + capture.transcript + '. If a detail is missing, read it from there instead of guessing.' : '')
 }
 
 const shortened = '[truncated, full text in transcript]'
-function limit(text: string, max: number) {
-  return text.length <= max ? text : text.slice(0, max - shortened.length).replace(/[\uD800-\uDBFF]$/, '') + shortened
+function limit(text: string, max: number, suffix = shortened) {
+  return text.length <= max ? text : text.slice(0, max - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix
 }
 
 function redact(text: string) {

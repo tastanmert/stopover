@@ -1,4 +1,4 @@
-# Stopover 1.4.0
+# Stopover 1.5.0
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -9,8 +9,8 @@ Stopover asks Claude Code to keep a Markdown note for each session. You can save
 ## What you get
 
 - Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note use separate sections, newest first.
-- `/stopover-handoff` clears the session after checking the note. Your first message in the new session gets the saved section as hidden context.
-- If the prompt cache is cold and the last answered turn updated your section, Stopover can reuse it without asking Claude to write it again.
+- When `/stopover-handoff` asks Claude to update the card, it waits for `STOPOVER-HANDOFF-READY` and checks for a unique matching heading on disk before clearing. Your first message in the new session gets the saved section as hidden context.
+- With a cold prompt cache, Stopover can reuse the section this session updated during the last answer. It checks that the section is unique and unchanged before clearing.
 - The row above the prompt shows context size at the limit you choose. Stopover displays one short line in English or Turkish and sends Claude the detailed instructions as hidden context.
 - Stopover makes no network requests and no extra model calls to keep the cache warm. Snapshots and logs stay under `~/.claude/stopover/`.
 
@@ -39,16 +39,18 @@ claude plugin install stopover@stopover
 
 ## Using the status row
 
-At the limit, choose **Compact & continue** or **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, a short notice shows the before and after sizes and whether a backup copy was saved.
+At the limit, choose **Compact & continue** or **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, Stopover announces it and mentions the backup if it saved one. Check **History** or `/stopover` for before and after sizes.
 
-Open **Settings** to save just the note or change the alert limit and mode for all sessions. The presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. Choose **Settings** again to close the panel.
+Open **Settings** to save just the note or change the alert limit and mode for all sessions. Auto is the default alert limit. The fixed presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. After the first measured reply following compaction, history shows the full input context. Older entries still show the summary count. Choose **Settings** again to close the panel.
+
+The automatic limit uses the session's base context and how fast it grows per model call, adjusted for the model's cache prices and cache lifetime. On Haiku 5.5 it aims for 85K or 95K when possible because a prompt over 100K costs five times as much for the whole request. If the measured base leaves too little room, especially in a 200K window, Stopover tells you once and leaves compaction to Claude Code.
 
 **Manual** is the default. Use a button or command to save a note or compact the conversation.
 
-**Auto** asks Claude Code to compact with the best session note it can verify. It never runs `/clear`.
+**Auto** asks Claude Code to compact with the best session note it can verify. It never runs `/clear`. Stopover waits for another answer if Claude Code reports a cold or expired prompt cache. When you start or resume a session, Auto requires a warm cache until Claude answers. After that, Auto can run if the cache status is unknown. After compaction, Auto waits for a new context measurement.
 
 - At or above the alert limit, Stopover waits three seconds after Claude finishes an answer. If the answer already updated your section, Stopover uses it without another model turn.
-- From 200K tokens up to the alert limit, Stopover waits 45 minutes after the last turn. This gives it a chance to save the note before Claude Code's idle compaction. If your computer sleeps, Claude Code may compact first.
+- Below the limit, Stopover waits 45 minutes from the last model response. Context must reach both 200K and the midpoint between the base and the limit. If your computer sleeps, Claude Code may compact first.
 
 Stopover checks the timers when you open or load a session and when you switch to Auto. Typing or starting a turn cancels the wait. Claude must be idle with an empty prompt box and no active tool calls. Background shells only block **Start fresh**.
 
@@ -76,7 +78,7 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
   "pluginConfigs": {
     "stopover@stopover": {
       "options": {
-        "compactAt": 250000,
+        "compactAt": 0,
         "mode": "manual",
         "handoffFile": "~/Documents/Notes/Claude sessions.md",
         "language": "auto"
@@ -90,8 +92,8 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
 | --- | --- | --- |
 | `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
 | `mode` | `manual` | Choose `auto` to save a note and compact at the limit or after 45 minutes idle from 200K tokens. |
-| `compactAt` | `250000` | Token count at which the row appears. Stopover leaves 40K tokens before engine compaction, or caps the limit at 60% of the window when the engine limit is unknown. The alert stays at or above 60K and at least 40K above the last summary size. `/stopover` shows the value in use. |
-| `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. Blank means one note per project under `~/.claude/stopover/notes/`. |
+| `compactAt` | `0` | Auto calculates the alert limit from the session’s base context, growth per model call and model price. Enter a positive token count for a fixed limit. Both use the engine limit when available. `/stopover` shows the value in use. |
+| `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. If a path is relative or contains a line break, Stopover warns you and uses the default. A blank setting gives you one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
 
 ## Using it with Obsidian
@@ -102,10 +104,10 @@ Point `handoffFile` at a note in your vault:
 "handoffFile": "~/Library/Mobile Documents/iCloud~md~obsidian/Documents/MyVault/Claude/Sessions.md"
 ```
 
-- Claude adds new sections above the first `##` heading and updates existing sections in place. Stopover ignores YAML front matter and headings inside code fences.
+- Claude adds new sections above the first `##` heading and updates existing sections in place. Stopover protects YAML front matter and ignores headings inside code fences.
 - When a note contains another section, Stopover rejects a full-file Write and asks Claude to edit its own section. During a card turn it also checks Edit and MultiEdit for changes to neighboring sections. A shell command can still change other sections. In that case Stopover saves the previous note under `snapshots/` and attaches a warning to your next message. It leaves the shared file as written.
 - If iCloud has evicted the file, open the note once to download it. Stopover leaves the placeholder alone and can still compact using a backup.
-- If your project's `CLAUDE.md` or `AGENTS.md` defines its own session card format or closing routine, Claude follows that instead of the default layout.
+- Claude follows the session card format in your project's `CLAUDE.md` or `AGENTS.md`. Only `/stopover-handoff` asks Claude to run the project's closing routine.
 
 ## What happens on disk
 
@@ -115,6 +117,8 @@ Point `handoffFile` at a note in your vault:
 | `~/.claude/stopover/notes/` | Default notes, one per project. |
 | `~/.claude/stopover/snapshots/<session>/` | Conversation backups mask common secret formats. A `note-before-*.md` file contains the original shared note in full. Keep these files private. |
 | `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
+
+After compaction, Stopover attaches the note path and any available snapshot and transcript paths to your next message as hidden context. Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
 
 The `attempt` field links entries for one operation. Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
 
@@ -134,6 +138,12 @@ The `attempt` field links entries for one operation. Automatic attempts use kind
 | `waiting:handoff` | Stopover kept the conversation open. The handoff paths are available for ten minutes. |
 | `failed:note` | Just save a note could not verify a section. The notice explains why. |
 | `skipped:…` | Stopover stood down, for example because you were typing or the session was busy. |
+
+## Limitations
+
+- If you open the same session twice with `--resume`, both processes can start Auto independently.
+- Auto can still compact without a card if both the transcript backup and the message backup fail.
+- The first Write is not atomic. If it reports overwriting another session’s changes, Stopover tries to save them in a `note-before` backup and warns you.
 
 ## Troubleshooting
 
@@ -170,6 +180,11 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 1.5.0
+
+- History shows the full context measured after compaction when available.
+- The alert limit defaults to Auto. Saved fixed limits still apply.
 
 ## 1.4.0
 
