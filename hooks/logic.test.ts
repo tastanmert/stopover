@@ -304,6 +304,36 @@ test('Görüntü gizli bilgi biçimlerini maskeler, normal metni korur', () => {
   expect(snapshotMarkdown(userRow(normal))).toBe('## Latest user message\n' + normal + '\n')
 })
 
+test('Maskeleme normal metni ve Slack adresinden sonraki yolu korur', () => {
+  const normal = '916384625b81b8f950dd9e1506ada969d82d15b7 20:11 12:34:56 host:port localhost:8080 12345678:AAörnek xapp-configuration https://hooks.slack.com/services/docs'
+  const url = 'https://hooks.slack.com/services/T000/B000/' + 'b'.repeat(24)
+  expect(parseSnapshot(userRow(normal + ' ' + url + '/docs son')).humans).toEqual([normal + ' [redacted]/docs son'])
+})
+
+test('Telegram bot kimliği 6 ile 10 hane olabilir, anahtar AA ile başlamak zorunda kalmaz', () => {
+  const key = 'Z-_' + '8'.repeat(32)
+  for (const id of ['123456', '1234567', '1234567890']) {
+    const token = id + ':' + key
+    expect(parseSnapshot(userRow(token + ' /bot' + token + '/getMe')).humans).toEqual(['[redacted] /bot[redacted]/getMe'])
+  }
+  const normal = '12345:' + key + ' 12345678901:' + key + ' 123456:' + key.slice(1) + ' 123456:' + key + 'a'
+  expect(parseSnapshot(userRow(normal)).humans).toEqual([normal])
+})
+
+test('Slack ve GovSlack yalnız webhook biçimindeki yolları maskeler', () => {
+  for (const domain of ['slack.com', 'slack-gov.com']) {
+    const base = 'https://hooks.' + domain + '/services/'
+    const normal = base + 'docs/setup/help ' + base + 'T1/Btest/docs ' + base + 'T1/C1/docs'
+    const hook = base + 'T4ABC/B1234/' + 'Ab9'.repeat(8)
+    expect(parseSnapshot(userRow(normal + ' ' + hook + '/docs')).humans).toEqual([normal + ' [redacted]/docs'])
+  }
+})
+
+test('Telegram API adresindeki bot anahtarı da maskelenir', () => {
+  const url = 'https://api.telegram.org/bot123456789:AA' + 'b'.repeat(33) + '/getMe'
+  expect(parseSnapshot(userRow(url)).humans).toEqual(['https://api.telegram.org/bot[redacted]/getMe'])
+})
+
 test('Bütün bölümlerde maskeleme mesaj ve komut sınırlarından önce yapılır', () => {
   const secret = 'sk-' + 's'.repeat(24)
   const text = snapshotMarkdown([userRow(secret), userRow('a'.repeat(1989) + ' ' + secret),

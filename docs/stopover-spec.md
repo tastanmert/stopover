@@ -1,8 +1,10 @@
-# Stopover 2.0.0
+# Stopover 2.0.1
 
 ## User actions
 
 In Manual mode (default), a button or command starts each Stopover attempt. Claude Code can still compact on its own. Cards are off by default. Set `handoffCards` to `true` to enable note and handoff actions and include a card in Stopover compactions. The alert limit defaults to Auto. The [threshold calculation](design.md#internal-constants) uses measured context and is capped by the engine limits. Settings also offers fixed limits. Settings saves the mode and limit for all sessions.
+
+With cards off, check for `handoffFile` or a Markdown file under `notes/` at the first interactive start. Show the upgrade notice once across sessions if either exists. A missing directory completes the check. Retry other read failures at the next interactive start.
 
 | Command | Button | Log kind | Success |
 | --- | --- | --- | --- |
@@ -39,11 +41,14 @@ Note checks and card turns apply only when cards are enabled.
 - Prefer the session ID prefix for unchanged sections, followed by the last verified key and then other owned keys. At 95% full, skip the card turn for compaction. Without a card, compact from the snapshot. If it fails, try masked session messages, then a transcript pointer. Auto requires a verified update or a backup.
 - Reuse the last answer's verified update for Auto or cold-cache handoff. Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Recheck the unique matching heading and block before every `/clear`. If verification fails, leave the session open. Preserve the paths and any owned card for ten minutes, including after `failed:clear`. Bind only when the source session clears into a different ID. Cancel on resume or fork.
 - Retry transient compaction errors after 5 seconds, 30 seconds and 2 minutes without another card turn. Stop polling for a free session after ten minutes. Show a skip reason and stop. Requeue an expired desktop marker once. Record success if Claude finishes while the user types.
-- Pass `auto`, `precompute` and unmarked `manual` through unchanged. Save the snapshot before forwarding manual or automatic compaction, waiting at most 5 seconds before forwarding anyway. Skip precomputation and subagents. Only after success attach available paths and a Grep reminder to the first human prompt. Include the note path only with cards enabled. If Claude compacts first, avoid a second summary.
+- Forward engine `auto` and unmarked `manual` events unchanged after waiting up to 5 seconds for the backup. Include setup in that wait. Forward even if setup or the backup fails. A refused timer ends the wait immediately. Skip precomputation and subagents.
+- Discard transcript and live message reads that finish after forwarding. Use messages supplied with the event if available. After success, allow up to 5 more seconds for a pending backup. Omit later backups from the reminder.
+- Mask Telegram bot tokens with 6 to 10 digit IDs, including those in API URLs. Mask Slack and GovSlack webhook URLs with `T…/B…/…` paths. Preserve trailing path segments.
+- Queue available paths for the first human prompt in the source session before returning success. Keep an unsaved reminder in memory across session switches until delivery or plugin exit. Return the engine result without waiting for logging or a window refresh. Include the Grep reminder when a backup or transcript path is available. Include the note path only with cards enabled. If Claude compacts first, avoid a second summary.
 
 ## Log results
 
-Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript`, `messages` or `pointer`, or `none` if all failed. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
+Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript`, `messages` or `pointer`, or `none` if all failed or the backup timed out. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
 
 | Result | Meaning |
 | --- | --- |

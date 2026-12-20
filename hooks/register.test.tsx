@@ -2,7 +2,7 @@ import { expect, mock, test as sdkTest } from 'claude-code/testing'
 import type { Engine, EngineCall, TestRest } from 'claude-code/testing'
 import type { ConfigSetArgs, EngineInterface, On, StateAddress, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
 import type { StopoverSession } from '../types'
-import { BACKUP_WAIT, MINUTE, SUMMARY } from './logic'
+import { MINUTE, SUMMARY } from './logic'
 import { register } from '../relay/hooks/register'
 import { register as registerStopover } from './register'
 
@@ -67,7 +67,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     language: '{"language":"tr"}' as string | undefined,
     get file() { return this.disk.get(note) },
     set file(value: string | undefined) { versions.set(note, ++this.version); if (value === undefined) this.disk.delete(note); else this.disk.set(note, value) },
-    readError: false, unreadableFile: '', jsonReads: [] as string[],
+    listError: false, readError: false, unreadableFile: '', jsonReads: [] as string[],
     leaseError: false, idError: false, transcriptMissing: false, transcriptLink: false,
     infoError: false, cwdError: false, clearAt: 1, realPaths: new Map<string, string>(),
     afterNoteRead: undefined as (() => void) | undefined,
@@ -145,8 +145,10 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   })
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
-  on('fs.exists', (_, e) => ({ value: data.disk.has(e.path) }))
+  on('fs.exists', (_, e) => ({ value: data.disk.has(e.path) ||
+    (e.path === root + 'notes' && [...data.disk.keys()].some(path => path.startsWith(e.path + '/'))) }))
   on('fs.list', (_, e) => {
+    if (e.path === root + 'notes' && data.listError) return { deny: 'disk' }
     const prefix = e.path + '/'
     const names = new Set([...data.disk.keys()].filter(path => path.startsWith(prefix))
       .map(path => path.slice(prefix.length).split('/')[0]!))
@@ -360,6 +362,7 @@ test('Oturum başlangıcı ve her başarılı özet pencereyi yeniler', async ($
   expect((await command($, 'stopover')).text).toContain('/ 250K')
   d.breakdown = { ...summary, autoCompactThreshold: 260000 }
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   expect((await command($, 'stopover')).text).toContain('/ 220K')
   await d.clock.advance(1)
   d.breakdown = undefined
@@ -949,6 +952,7 @@ test('Sürüm çakışmasını tekrar dener, günlük 2000 satır ve durum son 5
   })).join('\n') + '\n')
   await start($)
   await $.session.compact({ trigger: 'manual', messages })
+  await d.clock.settle()
   expect(d.logTries).toBe(5)
   expect(d.records()).toHaveLength(2000)
   expect(d.records()[0].at).toBe(new Date(MINUTE).toISOString())
@@ -1019,11 +1023,18 @@ function desktopHost(auto = false, disk = new Map<string, string>(), versions = 
       remove: async (path: string, { ifVersion }: { ifVersion: number }) =>
         ({ isDeleted: versions.get(path) === ifVersion && disk.delete(path), version: 0 }),
     },
-    clock: { now: () => now, after: (ms: number, run: () => Promise<void>) => {
-      const timer = { at: now + ms, run }
-      timers.add(timer)
-      return { cancel: () => timers.delete(timer) }
-    } },
+    clock: { now: () => now,
+      sleep: (ms: number, { signal }: { signal: AbortSignal }) => new Promise<void>(resolve => {
+        const timer = { at: now + ms, run: async () => resolve() }
+        timers.add(timer)
+        signal.addEventListener('abort', () => timers.delete(timer))
+      }),
+      after: (ms: number, run: () => Promise<void>) => {
+        const timer = { at: now + ms, run }
+        timers.add(timer)
+        return { cancel: () => timers.delete(timer) }
+      },
+    },
     env: { get: () => '/home/test' },
     prompt: { read: () => ({ text: d.draft }), submit: ({ text }: { text: string }) => { d.prompts.push(text); return {} } },
     stopoverRelay: { armPrompt() {}, status: () => ({ injected: true }), disarm() {} },
@@ -1109,13 +1120,191 @@ for (const cause of ['boş', 'yazma', 'geri okuma', 'kart sırasında değişti'
   })
 }
 
+sdkTest('Yedek hiç dönmezse motor sonucu ikinci sürenin sonunda yedeksiz döner', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  let release!: () => void
+  d.transcriptGate = new Promise<void>(resolve => { release = resolve })
+  let result: SessionCompactResult | undefined
+  const compacting = $.session.compact({ trigger: 'auto', messages }).then(value => { result = value })
+  await d.clock.advance(5000)
+  await d.clock.settle()
+  expect(d.compacts).toHaveLength(1)
+  await d.clock.advance(4999)
+  expect(result).toBeUndefined()
+  await d.clock.advance(1)
+  await d.clock.settle()
+  const returned = result
+  release()
+  await compacting
+  await d.clock.settle()
+  expect(returned).toEqual(d.result)
+  expect(d.records().filter(r => r.result === 'compacted').map(r => r.backup)).toEqual(['none'])
+  expect((await send($, 'next')).context).toEqual(['This session was compacted.'])
+})
+
+for (const phase of ['ilk beklemede', 'motor başladıktan sonra']) {
+  test('Reddedilen yedek motor sonucunu engellemez ve bir kez kaydedilir / ' + phase, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    d.host.session.info = async () => { await gate; throw Error('disk') }
+    const logs: string[] = []
+    d.host.ui.log = text => {
+      if (text.includes('transcript path')) throw Error('logger')
+      if (text.includes('logger')) logs.push(text)
+    }
+    const compacting = d.deliver()
+    await clock.settle()
+    await d.advance(phase === 'ilk beklemede' ? 4999 : 5000)
+    await clock.settle()
+    expect(d.compacts).toHaveLength(phase === 'ilk beklemede' ? 0 : 1)
+    release()
+    expect(await compacting).toEqual({ messages, tokensBefore: 300000, tokensAfter: 30000 })
+    expect(d.compacts).toHaveLength(1)
+    expect(logs).toHaveLength(1)
+    await clock.settle()
+    expect(d.records().at(-1)).toMatchObject({ result: 'compacted', backup: 'none' })
+  })
+}
+
+test('Deneme kimliği alınamazsa motor yine çalışır', async () => {
+  const d = desktopHost()
+  d.host.clock.now = async () => { throw Error('clock') }
+  expect((await d.deliver()).skip).toBeUndefined()
+  expect(d.compacts).toHaveLength(1)
+})
+
+test('Oturum kimliği takılsa da iki bekleme süresi aşılmaz', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  d.host.session.id = () => new Promise(() => {})
+  let result: SessionCompactResult | undefined
+  void d.deliver().then(value => { result = value })
+  await d.advance(5000)
+  await clock.settle()
+  expect(d.compacts).toHaveLength(1)
+  await d.advance(5000)
+  await clock.settle()
+  expect(result).toEqual({ messages, tokensBefore: 300000, tokensAfter: 30000 })
+})
+
+test('clock.after reddedilse ve uyku kurulamazsa yedek beklenmez', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  d.host.clock.after = () => { throw Error('refused') }
+  d.host.clock.sleep = async () => { throw Error('refused') }
+  d.host.session.info = () => new Promise(() => {})
+  let result: SessionCompactResult | undefined
+  void d.deliver().then(value => { result = value })
+  await clock.settle()
+  expect(d.compacts).toHaveLength(1)
+  expect(result).toEqual({ messages, tokensBefore: 300000, tokensAfter: 30000 })
+})
+
+test('Günlük yazımı takılsa da motor sonucu ve ilk istemin hatırlatması hazırdır', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  const write = d.host.fs.write
+  let blocked = false
+  d.host.fs.write = (async (path: string, text: string, options: { ifVersion: number }) => {
+    if (path !== logPath) return write(path, text, options)
+    blocked = true
+    return new Promise(() => {})
+  }) as typeof write
+  let result: SessionCompactResult | undefined
+  void d.deliver().then(value => { result = value })
+  await clock.settle()
+  expect(blocked).toBe(true)
+  expect(result).toEqual({ messages, tokensBefore: 300000, tokensAfter: 30000 })
+  const reply = await d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as { context?: string[] }
+  expect(reply.context?.[0]).toContain('/snapshots/')
+})
+
+// The SDK test kit skips a hook that forwards an empty messages array.
+for (const late of ['transkript', 'canlı mesajlar']) {
+  test('Boş olay mesajlarıyla geç okuma yedeğe girmez / ' + late, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const read = d.host.fs.read
+    let reading = ''
+    d.host.fs.read = (async (path: string) => {
+      if (path !== '/work/main.jsonl') return read(path)
+      if (late !== 'transkript') return 'bad'
+      reading = 'transkript'
+      await gate
+      return JSON.stringify({ type: 'user', message: { content: 'after compact' } })
+    }) as typeof read
+    d.host.session.messages = (async () => {
+      reading = 'canlı mesajlar'
+      await gate
+      return [{ role: 'user' as const, text: 'after compact', toolUses: [] }]
+    }) as unknown as typeof d.host.session.messages
+    const compacting = d.dispatch('session.compact', { trigger: 'auto', messages: [] }, e => {
+      d.compacts.push(e)
+      return { messages }
+    })
+    await clock.settle()
+    expect(reading).toBe(late)
+    await d.advance(4999)
+    expect(d.compacts).toHaveLength(0)
+    await d.advance(1)
+    await clock.settle()
+    expect(d.compacts).toHaveLength(1)
+    release()
+    expect(await compacting).toEqual({ messages })
+    await clock.settle()
+    expect([...d.disk.keys()].filter(path => path.includes('/snapshots/'))).toEqual([])
+    expect(d.records().at(-1)).toMatchObject({ result: 'compacted', backup: 'none' })
+    const reply = await d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as { context?: string[] }
+    expect(reply.context?.[0]).toContain('Full transcript: /work/main.jsonl')
+    expect(reply.context?.[0]).not.toContain('Snapshot:')
+  })
+}
+
+test('İkinci süre sonunda oturum değişirse hatırlatma kaynak oturuma döner', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  const info = d.host.session.info
+  d.host.session.info = () => new Promise(() => {})
+  const compacting = d.deliver()
+  await clock.settle()
+  await d.advance(5000)
+  await clock.settle()
+  const getId = d.host.session.id
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  d.host.session.id = async () => { await gate; return d.id }
+  await d.advance(5000)
+  await compacting
+  d.host.session.id = getId
+  d.host.session.info = info
+  d.id = 'other'
+  await d.dispatch('session.start', {})
+  release()
+  const prompt = () => d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as Promise<{ context?: string[] }>
+  expect((await prompt()).context).toBeUndefined()
+  d.id = id
+  await d.dispatch('session.start', {})
+  expect((await prompt()).context?.[0]).toContain('This session was compacted.')
+  expect((await prompt()).context).toBeUndefined()
+})
+
 test('Yavaş diskte motor özeti beklemez, geç biten görüntü hatırlatmaya girer', async ($, on) => {
   const d = engine(on, $)
   await start($)
   let release = () => {}
+  d.replaceTranscript = true
+  d.source = JSON.stringify({ type: 'user', message: { content: 'before compact' } })
   d.transcriptGate = new Promise<void>(resolve => { release = resolve })
   const compacting = $.session.compact({ trigger: 'auto', messages })
-  await d.clock.advance(BACKUP_WAIT - 1)
+  await d.clock.advance(4999)
   expect(d.compacts).toHaveLength(0)
   await d.clock.advance(1)
   await d.clock.settle()
@@ -1124,6 +1313,8 @@ test('Yavaş diskte motor özeti beklemez, geç biten görüntü hatırlatmaya g
   expect(await compacting).toEqual(d.result)
   const saved = [...d.disk.keys()].find(path => path.includes('/snapshots/'))
   expect(saved).toBeDefined()
+  expect(d.disk.get(saved!)).toContain('Devam')
+  expect(d.disk.get(saved!)).not.toContain('after compact')
   expect((await send($, 'next')).context?.join('\n')).toContain(saved!)
 })
 
@@ -1784,13 +1975,15 @@ test('Motor özeti bekleyen özet isteğini kapatır', { options: { language: 'e
   expect(d.toasts).toEqual(['Note saved. Claude Code compacted the conversation in the meantime.'])
 })
 
-test('Motor özeti masaüstü kuyruğunu kapatır', async () => {
+test('Motor özeti masaüstü kuyruğunu kapatır', async (_, on) => {
+  const clock = mock.clock(on)
   const d = desktopHost()
   await d.start()
   expect(d.marks[0]).toContain('stopover-')
   await d.deliver()
   expect((await d.deliver(d.marks[0])).skip).toBeDefined()
   await d.advance(121000)
+  await clock.settle()
   expect(d.compacts.map(e => e.trigger)).toEqual(['auto'])
   expect(d.records().filter(r => r.kind === 'manual').map(r => r.result)).toEqual(['started', 'compacted:by-other'])
   expect(d.toasts).toEqual(['Note saved. Claude Code compacted the conversation in the meantime.'])
@@ -3246,6 +3439,7 @@ test('Motor özeti ölçülemezse son etkin eşik korunur', async ($, on) => {
   expect((await command($, 'stopover')).text).toContain('/ 150K')
   d.breakdown = { ...summary, autoCompactThreshold: 90000 }
   await $.session.compact({ trigger: 'manual', messages })
+  await d.clock.settle()
   expect((await command($, 'stopover')).text).toContain('/ 150K')
 })
 
@@ -3634,6 +3828,7 @@ test('Akışta geciken ilk araç yanıtı tabanı belirler ve Fable çağrılar�
     })
     await start($)
     await $.session.compact({ trigger: 'manual', messages })
+    await d.clock.settle()
     for (let index = 0; index < 4; index++) {
       const response = $.turn.step({ turnId: 't1', index, model: 'claude-fable', messageCount: index + 1 })
       for await (const _ of response) { /* Drain the stream. */ }
@@ -4020,7 +4215,8 @@ test('Relay hazırlanırken soğuyan önbellekte otomatik istem gönderilmez', a
 })
 
 for (const source of ['official', 'Stopover']) {
-  test('Günlük yazılırken ilk mesaj hatırlatmayı alır / ' + source, async () => {
+  test('Günlük yazılırken ilk mesaj hatırlatmayı alır / ' + source, async (_, on) => {
+    const clock = mock.clock(on)
     const d = desktopHost()
     if (source === 'Stopover') await d.start()
     else await d.dispatch('session.start', {})
@@ -4035,6 +4231,7 @@ for (const source of ['official', 'Stopover']) {
       return save(path, text, options)
     }) as typeof save
     await d.deliver(d.marks[0])
+    await clock.settle()
     expect(context?.[0]).toContain(note)
     expect(context?.[0]).toContain('/snapshots/')
     expect(context?.[0]).toContain('/work/main.jsonl')
@@ -4045,6 +4242,7 @@ test('Özet sonrası ilk ölçüm beklenirken başlangıç Auto kurmaz', automat
   const d = engine(on, $)
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   d.measure(300000)
   await start($)
   await d.clock.advance(3000)
@@ -4055,12 +4253,14 @@ test('Geciken günlük güncellemesi ikinci özetin ölçümüyle ezilmez', asyn
   const d = engine(on, $)
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   d.conflicts = d.logTries + 10
   d.measure(123000)
   await finish($)
   d.conflicts = 0
   await d.clock.advance(1)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   d.measure(67000)
   await finish($)
   expect(d.records().map(row => row.contextAfter)).toEqual([123000, 67000])
@@ -4122,7 +4322,8 @@ test('Ortak depoda yalnız süresi devam eden devir eski yedeği korur', async (
 })
 
 for (const phase of ['before', 'submitting', 'injected']) {
-  test('Motor yalnız gönderim öncesinde kartı iptal eder / ' + phase, async () => {
+  test('Motor yalnız gönderim öncesinde kartı iptal eder / ' + phase, async (_, on) => {
+    const clock = mock.clock(on)
     const d = desktopHost(true)
     d.host.stopoverRelay.status = async () => ({ injected: phase === 'injected' })
     if (phase === 'before') d.host.stopoverRelay.armPrompt = async () => { await d.deliver() }
@@ -4136,6 +4337,7 @@ for (const phase of ['before', 'submitting', 'injected']) {
     }
     await d.dispatch('session.start', {})
     await d.advance(3000)
+    await clock.settle()
     if (phase === 'before') {
       expect(d.prompts).toEqual([])
       expect(d.records().map(row => row.result)).toContain('skipped:engine-compacted')
@@ -4267,6 +4469,7 @@ test('Eşleşmeyen ölçüm günlüğü yazmaz ve 24 saatte düşer', async ($, 
   const states = sessionChanges(on)
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   d.disk.set(logPath, '{"result":"started"}\n')
   const writes = d.logTries
   d.measure(70000)
@@ -4303,7 +4506,8 @@ for (const initial of [undefined, '  ']) {
 }
 
 for (const phase of ['motor', 'yedek', 'talimat']) {
-  test('Motor özeti sırasında ikinci istek gönderilmez / ' + phase, async () => {
+  test('Motor özeti sırasında ikinci istek gönderilmez / ' + phase, async (_, on) => {
+    const clock = mock.clock(on)
     const d = desktopHost()
     d.reject = () => { throw Error('network') }
     await d.start()
@@ -4344,6 +4548,7 @@ for (const phase of ['motor', 'yedek', 'talimat']) {
       await compact
     }
     await d.advance(10 * MINUTE)
+    await clock.settle()
     expect(d.calls).toEqual([0])
     expect(d.records().filter(r => r.kind === 'manual').map(r => r.result)).toEqual(['started', 'compacted:by-other'])
   })
@@ -4600,7 +4805,8 @@ test('Boşta kalan oturumda aynı kira çakışması tek bildirim verir', idleOp
   expect(d.disk.get(leasePath)).toBe(lease)
 })
 
-test('Hazırlık sırasında motor özeti hatırlatmayı kaydeder ve kirayı bırakır', async () => {
+test('Hazırlık sırasında motor özeti hatırlatmayı kaydeder ve kirayı bırakır', async (_, on) => {
+  const clock = mock.clock(on)
   const d = desktopHost()
   await d.dispatch('session.start', {})
   const save = d.host.fs.write
@@ -4622,6 +4828,7 @@ test('Hazırlık sırasında motor özeti hatırlatmayı kaydeder ve kirayı bı
   await d.dispatch('command.run', { command: 'stopover-compact', args: '' })
   resume()
   await compact
+  await clock.settle()
   const state = JSON.stringify([...d.state])
   expect(state).toContain('"afterCompact":true')
   expect(state).toContain('Snapshot: ')
@@ -5010,6 +5217,34 @@ sdkTest('Eski not yolu tek başına kartı açmaz, not ve devir komutları ayar�
     expect(d.clears).toEqual([])
   })
 
+sdkTest('Etkileşimsiz başlangıç kart uyarısını tüketmez', async ($, on) => {
+  const d = engine(on, $)
+  d.file = peer
+  await start($, false)
+  expect(d.toasts).toEqual([])
+  await start($)
+  expect(d.toasts.filter(text => text.includes('handoffCards'))).toHaveLength(1)
+})
+
+sdkTest('Notlar listelenemezse kart uyarısı sonraki başlangıçta yeniden denenir', async ($, on) => {
+  const d = engine(on, $)
+  d.file = peer
+  d.listError = true
+  await start($)
+  expect(d.toasts).toEqual([])
+  d.listError = false
+  await start($)
+  expect(d.toasts.filter(text => text.includes('handoffCards'))).toHaveLength(1)
+})
+
+sdkTest('Başka oturum kart uyarısını okuma ile yazma arasında aldıysa uyarı tekrarlanmaz', async ($, on) => {
+  on('store.get', { key: 'notice:cards' }, () => ({ value: undefined }))
+  const d = engine(on, $, undefined, { 'notice:cards': true })
+  d.file = peer
+  await start($)
+  expect(d.toasts).toEqual([])
+})
+
 sdkTest('1.x notu olan kullanıcıya kartların kapandığı bir kez söylenir', async ($, on) => {
   const shared = {}
   const d = engine(on, $, undefined, shared)
@@ -5024,6 +5259,8 @@ sdkTest('1.x notu olan kullanıcıya kartların kapandığı bir kez söylenir',
 
 sdkTest('Notu olmayan yeni kullanıcı kart uyarısı görmez', async ($, on) => {
   const d = engine(on, $)
+  await start($)
+  d.file = peer
   await start($)
   await d.clock.settle()
   expect(d.toasts.filter(text => text.includes('handoffCards'))).toEqual([])

@@ -1,6 +1,6 @@
 {
   "name": "stopover",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Stopover saves a searchable Markdown snapshot before Claude Code compacts a conversation.",
   "author": {
     "name": "tastanmert",

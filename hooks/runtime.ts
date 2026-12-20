@@ -24,6 +24,8 @@ export type Attempt = {
   unleased?: boolean
   clearing?: boolean
   lease?: { path: string; version: number; expiresAt: number; timer?: Timer; renewing?: Promise<LeaseProblem | undefined>; problem?: LeaseProblem }
+  forwarded?: boolean
+  backupLog?: Promise<unknown>
   backup?: 'transcript' | 'messages' | 'pointer' | 'none'
   card?: 'verified' | 'previous' | 'snapshot'
   turnStarted?: boolean
@@ -71,6 +73,7 @@ export type Stopover = {
   generation: number
   sessionGeneration: number
   ready?: Promise<void>
+  pendingReminders: Set<{ id: string; text: string }>
   reminderReady?: Promise<void>
   recent?: { expiresAt: number; rows: Promise<string> }
   nextSweep?: number
@@ -98,5 +101,5 @@ export type Stopover = {
 export function createStopover(config: Settings): Stopover {
   const pid = (globalThis as { process?: { pid?: number } }).process?.pid
   const owner = (pid ? pid + '-' : '') + Math.random().toString(36).slice(2)
-  return { owner, config, language: config.language === 'tr' ? 'tr' : 'en', generation: 0, sessionGeneration: 0, engineCompactions: 0, tools: 0 }
+  return { owner, config, pendingReminders: new Set(), language: config.language === 'tr' ? 'tr' : 'en', generation: 0, sessionGeneration: 0, engineCompactions: 0, tools: 0 }
 }
