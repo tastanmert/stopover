@@ -2,7 +2,7 @@ import { expect, mock, test as sdkTest } from 'claude-code/testing'
 import type { Engine, EngineCall, TestRest } from 'claude-code/testing'
 import type { ConfigSetArgs, EngineInterface, On, StateAddress, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
 import type { StopoverSession } from '../types'
-import { MINUTE, SUMMARY } from './logic'
+import { BACKUP_WAIT, MINUTE, SUMMARY } from './logic'
 import { register } from '../relay/hooks/register'
 import { register as registerStopover } from './register'
 
@@ -71,6 +71,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     leaseError: false, idError: false, transcriptMissing: false, transcriptLink: false,
     infoError: false, cwdError: false, clearAt: 1, realPaths: new Map<string, string>(),
     afterNoteRead: undefined as (() => void) | undefined,
+    transcriptGate: undefined as Promise<void> | undefined,
     beforeWrite: undefined as ((path: string) => void) | undefined,
     clears: [] as number[], prompts: [] as string[],
     compacts: [] as (SessionCompactInput & { caller: string })[], commands: [] as string[],
@@ -159,7 +160,8 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     ({ value: { kind: 'file', isLink: e.path === data.transcript && data.transcriptLink,
     mtimeMs: data.times.get(e.path) ?? 0, realPath: data.realPaths.get(e.path),
     size: e.path === data.transcript ? data.source.length : data.disk.get(e.path)?.length ?? 0, version: version(e.path) } }))
-  on('fs.read', (_, e) => {
+  on('fs.read', async (_, e) => {
+    if (e.path === data.transcript && data.transcriptGate) await data.transcriptGate
     if (e.path === note) data.noteReads++
     if (e.path === logPath) data.logReads++
     if (e.path.endsWith('.json') && e.length !== undefined) data.jsonReads.push(e.path)
@@ -1106,6 +1108,24 @@ for (const cause of ['boş', 'yazma', 'geri okuma', 'kart sırasında değişti'
     expect(d.compacts[1]?.instructions).toBeUndefined()
   })
 }
+
+test('Yavaş diskte motor özeti beklemez, geç biten görüntü hatırlatmaya girer', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  let release = () => {}
+  d.transcriptGate = new Promise<void>(resolve => { release = resolve })
+  const compacting = $.session.compact({ trigger: 'auto', messages })
+  await d.clock.advance(BACKUP_WAIT - 1)
+  expect(d.compacts).toHaveLength(0)
+  await d.clock.advance(1)
+  await d.clock.settle()
+  expect(d.compacts).toHaveLength(1)
+  release()
+  expect(await compacting).toEqual(d.result)
+  const saved = [...d.disk.keys()].find(path => path.includes('/snapshots/'))
+  expect(saved).toBeDefined()
+  expect((await send($, 'next')).context?.join('\n')).toContain(saved!)
+})
 
 test('Alt ajan atlanır, motorun reddettiği ana özetin görüntüsü korunur', async ($, on) => {
   const d = engine(on, $)
@@ -4989,6 +5009,40 @@ sdkTest('Eski not yolu tek başına kartı açmaz, not ve devir komutları ayar�
     expect(d.prompts).toEqual([])
     expect(d.clears).toEqual([])
   })
+
+sdkTest('1.x notu olan kullanıcıya kartların kapandığı bir kez söylenir', async ($, on) => {
+  const shared = {}
+  const d = engine(on, $, undefined, shared)
+  d.file = peer
+  await start($)
+  await d.clock.settle()
+  expect(d.toasts.filter(text => text.includes('handoffCards'))).toHaveLength(1)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await d.clock.settle()
+  expect(d.toasts.filter(text => text.includes('handoffCards'))).toHaveLength(1)
+})
+
+sdkTest('Notu olmayan yeni kullanıcı kart uyarısı görmez', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  await d.clock.settle()
+  expect(d.toasts.filter(text => text.includes('handoffCards'))).toEqual([])
+})
+
+sdkTest('Eski not yolu ayarlıysa kart uyarısı gösterilir', { options: { handoffFile: '/notes/x.md' } }, async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  await d.clock.settle()
+  expect(d.toasts.filter(text => text.includes('handoffCards'))).toHaveLength(1)
+})
+
+test('Kartlar açıkken yükseltme uyarısı gösterilmez', async ($, on) => {
+  const d = engine(on, $)
+  d.file = peer
+  await start($)
+  await d.clock.settle()
+  expect(d.toasts.filter(text => text.includes('Stopover 2.0'))).toEqual([])
+})
 
 for (const trigger of ['manual', 'auto'] as const) {
   sdkTest('Motor çağrılmadan önce görüntü diskte, Grep işaretçisi tek kullanımlık / ' + trigger, async ($, on) => {

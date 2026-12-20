@@ -4,7 +4,7 @@ The default path saves a local Markdown snapshot at the start of compaction. Cla
 
 In 14 compactions from a 45-day review, cards raised coverage from 42 to 44 of 104 tracked details. Neither the summaries nor the cards preserved any of the 13 complete edit paths or 40 exact commands. Of 94 plugin prompts, 18 arrived during ongoing work. In a separate test, four summaries of one session retained 8, 0, 4 and 48 facts out of 48. The second contained 16 invented details. The card retained none of the 48 facts. A snapshot plus Grep recovered all 48 at about 21K input tokens. The test measured recall. Overall task success remains unmeasured.
 
-Upgrade from 1.x by setting `handoffCards: true` to restore the note workflow. A saved `mode: "auto"` still schedules compaction independently. Switch to `manual` to leave timing to the engine and user.
+Upgrade from 1.x by setting `handoffCards: true` to restore the note workflow. With cards off, the first session start shows one notice if `handoffFile` is set or `notes/` holds a Markdown file. The `notice:cards` store key keeps it from repeating. A saved `mode: "auto"` still schedules compaction independently. Switch to `manual` to leave timing to the engine and user.
 
 ## Principles
 
@@ -144,7 +144,7 @@ For a known desktop incompatibility, queue `/compact stopover-<n>-<n>`. Only a m
 
 ### 5. Engine compactions
 
-For main-session `auto` and unmarked `manual` events, the pre-compaction step runs in `session.compact` before `next(e)`. Write and verify the snapshot under `~/.claude/stopover/snapshots/<session>/` before forwarding the original event. Use the same fallback chain as section 4, taking the last 32 event messages when available. Stopover's own requests already saved a backup in section 4. Pass `precompute` and subagent events through untouched.
+For main-session `auto` and unmarked `manual` events, the pre-compaction step runs in `session.compact` before `next(e)`. Write and verify the snapshot under `~/.claude/stopover/snapshots/<session>/` before forwarding the original event. Wait at most `BACKUP_WAIT` (5 seconds). After that, forward the event and let the backup finish, then use it for the reminder. Use the same fallback chain as section 4, taking the last 32 event messages when available. Stopover's own requests already saved a backup in section 4. Pass `precompute` and subagent events through untouched.
 
 A skip or failure leaves the snapshot on disk without a reminder. After success, save the reminder before logging the result. Include available paths even if one backup failed. Include the note path only with cards enabled. The English reminder ends with “Do not guess missing details. Use Grep to search this file.” Keep the reminder until a human prompt carries it successfully.
 

@@ -85,6 +85,9 @@ export function coldCache(u: SessionUsage, now: number) {
   return cache?.isWarm === false || (cache?.expiresAt !== undefined && cache.expiresAt < now)
 }
 
+// Engine compaction waits for the backup only this long. A slow disk must not hold up the summary.
+export const BACKUP_WAIT = 5000
+
 export type EngineLimits = { window: number; engineAt?: number; model?: string; base?: number }
 
 export function maxThreshold(u: SessionUsage | undefined, engine?: EngineLimits) {
@@ -437,7 +440,7 @@ function redact(text: string) {
     .replace(/((?:--(?:[\w-]{1,64}-)?(?:token|key|secret|password)|\bauthorization)\b["']?(?:[ \t]*[=:][ \t]*|[ \t]+))(?:Basic[ \t]+|Bearer[ \t]+)?(?:"[^"]*"|'[^']*'|[^\s]+)/gi, '$1[redacted]')
     .replace(/(\b[a-z][\w+.-]{0,31}:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1[redacted]@')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    .replace(/(?<![\w-])(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|glpat-[\w-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g, '[redacted]')
+    .replace(/(?<![\w-])(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|glpat-[\w-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|sbp_[a-f0-9]{40}|sb_secret_[\w-]{16,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|SG\.[\w-]{16,}\.[\w-]{16,}|xapp-[A-Za-z0-9-]{10,}|\d{8,10}:AA[\w-]{33}|https:\/\/hooks\.slack\.com\/services\/[\w/]+|https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+)/g, '[redacted]')
     .replace(/((?<![\w-])[\w-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTHORIZATION)["']?[ \t]*[=:]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"']+)/gi, '$1[redacted]')
 }
 

@@ -288,6 +288,10 @@ test('Görüntü gizli bilgi biçimlerini maskeler, normal metni korur', () => {
   for (const secret of ['sk-' + token, 'sk-ant-0123456789', 'github_pat_' + token,
     ...[...'pousr'].map(c => 'gh' + c + '_' + token), ...[...'abprs'].map(c => 'xox' + c + '-12345-6789'),
     'AKIA' + 'A'.repeat(16), 'eyJabcdefgh.abcdefgh.abcdefgh',
+    'sk_live_' + token, 'rk_test_' + token, 'whsec_' + token, 'sbp_' + 'a1'.repeat(20), 'sb_secret_' + token,
+    'npm_' + 'A'.repeat(36), 'hf_' + 'A'.repeat(34), 'ya29.' + token, 'SG.' + token + '.' + token, 'xapp-1-A0-123456789',
+    '123456789:AA' + 'b'.repeat(33), 'https://hooks.slack.com/services/T000/B000/' + token,
+    'https://discord.com/api/webhooks/1234567890/' + token,
     '-----BEGIN RSA PRIVATE KEY-----\nörnek\n-----END RSA PRIVATE KEY-----']) {
     expect(snapshotMarkdown(userRow('ön ' + secret + ' son'))).toBe('## Latest user message\nön [redacted] son\n')
   }

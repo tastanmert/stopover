@@ -1,11 +1,11 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import { atom, memberOf, read, update } from 'claude-code'
-import type { EngineInterface, Register, SessionMessage, SessionCompacted, SessionCompactResult, SessionUsage } from 'claude-code'
+import type { EngineInterface, Register, SessionMessage, SessionCompacted, SessionCompactResult, SessionUsage, Timer } from 'claude-code'
 import type { StopoverLive, StopoverSession } from '../types'
 import { absolutePath, CARD_READY, HANDOFF_READY, cardHeading, cardPlaceholder, cardPrompt, verifyCard, checked, desktopFallback,
   contextBase, detectLanguage, IDLE_MIN, IDLE_NOTE_DELAY, initial, instructions, maxThreshold, meter, MINUTE, mismatch, settings,
   sections, changes, orderedKeys, cardWindow, previewEdit, foreignParts, toolEvidence, type ToolEvidence, type EngineLimits,
-  recheckCard, sameNote, sessionCard, snapshotMarkdown, threshold, tokens, coldCache } from './logic'
+  recheckCard, sameNote, sessionCard, snapshotMarkdown, threshold, tokens, coldCache, BACKUP_WAIT } from './logic'
 import { messages } from './i18n'
 import type { Language } from './i18n'
 import { createStopover } from './runtime'
@@ -356,6 +356,13 @@ async function backup($: EngineInterface, app: Stopover, attempt: Attempt, fallb
     await audit($, app, attempt, 'snapshot:none')
     return { transcript, path: '', text: '' }
   }
+}
+
+async function within<T>($: EngineInterface, work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: Timer | undefined
+  const late = new Promise<undefined>(resolve => { timer = $.clock.after(ms, () => resolve(undefined)) })
+  try { return await Promise.race([work, late]) }
+  finally { timer?.cancel() }
 }
 
 async function attemptId($: EngineInterface) {
@@ -1498,6 +1505,10 @@ async function init($: EngineInterface, app: Stopover, drawing: boolean) {
     if (drawing) $.clock.after(0, warn)
     else await warn()
   }
+  if (!app.config.handoffCards) {
+    if (drawing) $.clock.after(0, () => cardsNotice($, app))
+    else await cardsNotice($, app)
+  }
   if (app.config.autoThreshold && app.config.mode === 'manual' && !state.noRoomWarned) {
     const check = async () => {
       if (await $.session.id() === id) await measure($, app, id)
@@ -1514,6 +1525,17 @@ async function init($: EngineInterface, app: Stopover, drawing: boolean) {
     if (drawing) $.clock.after(0, () => showNotice($, id))
     else await showNotice($, id)
   }
+}
+
+// 1.x kept cards on by default. Tell a user who relied on them, once, how to keep them.
+async function cardsNotice($: EngineInterface, app: Stopover) {
+  try {
+    if (await $.store.get('notice:cards')) return
+    await $.store.set('notice:cards', true)
+    let used = !!app.config.handoffFile
+    if (!used) used = (await $.fs.list(await storage($, 'notes'))).some(f => f.kind === 'file' && f.name.endsWith('.md'))
+    if (used) $.ui.toast(messages[app.language].cardsUpgrade)
+  } catch (error) { debug($, 'cards notice', error) }
 }
 
 async function reset($: EngineInterface, app: Stopover, keepHandoff = false) {
@@ -2013,11 +2035,14 @@ export const register: Register = (on, options) => {
       catch (error) { debug($, 'compact session', error); return next(e) }
       // session.compact is the module's pre-compaction boundary. Persist before yielding to the engine.
       const event: Attempt = { id, kind: 'official', attempt: await attemptId($) }
-      const capture = await backup($, app, event, false, e.messages)
+      const saving = backup($, app, event, false, e.messages)
+      saving.catch(error => debug($, 'snapshot', error))
+      // Past the wait the engine proceeds. The backup still finishes and backs the reminder.
+      await within($, saving, BACKUP_WAIT)
       const result = await next(e)
       if (result.skip === undefined) {
         completed = true
-        try { await official($, app, id, sessionGeneration, result, event, capture, e.trigger === 'auto') }
+        try { await official($, app, id, sessionGeneration, result, event, await saving, e.trigger === 'auto') }
         catch (error) { debug($, 'official', error) }
       }
       return result

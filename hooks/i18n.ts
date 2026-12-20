@@ -28,6 +28,7 @@ export const messages = {
   tr: {
     grep: 'Eksik ayrıntıyı tahmin etme, bu dosyada Grep ile ara.',
     cardsDisabled: 'Oturum notu için /config içinde handoffCards ayarını aç.',
+    cardsUpgrade: 'Stopover 2.0: oturum kartları artık varsayılan olarak kapalı. /stopover-handoff ve Yeni oturuma geç için /config içinde handoffCards ayarını aç.',
     compacted: 'özetlendi',
     snapshotDone: (path: string) => path ? 'Sohbet özetlendi. Yedek ' + path + ' dosyasında.' : 'Sohbet özetlendi. Yedek alınamadı.',
     modeSaved: { manual: 'Elle özetleme seçildi.', auto: 'Otomatik özetleme seçildi.' },
@@ -104,6 +105,7 @@ export const messages = {
   en: {
     grep: 'Do not guess missing details. Use Grep to search this file.',
     cardsDisabled: 'Enable handoffCards in /config to use session notes.',
+    cardsUpgrade: 'Stopover 2.0: session cards are now off by default. To keep /stopover-handoff and Start fresh, enable handoffCards in /config.',
     compacted: 'compacted',
     snapshotDone: (path: string) => path ? 'Conversation compacted. Snapshot saved at ' + path + '.' : 'Conversation compacted. Backup failed.',
     modeSaved: { manual: 'Manual compaction selected.', auto: 'Automatic compaction selected.' },

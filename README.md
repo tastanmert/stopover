@@ -10,7 +10,7 @@ Claude Code decides when to compact unless you run `/compact` yourself or opt in
 
 Stopover keeps your saved `mode`. Choose `manual` to leave timing to Claude Code or yourself. If you previously used `auto`, that schedule still runs. The automatic alert limit (`compactAt: 0`) only calculates a threshold.
 
-To restore the previous card workflow, set `handoffCards` to `true` in `/config`. Keep your existing `handoffFile`. Set `mode` to `auto` as well if you want Stopover to request a card and compact on its own schedule.
+To restore the previous card workflow, set `handoffCards` to `true` in `/config`. If you have a `handoffFile` or notes under `~/.claude/stopover/notes/`, Stopover reminds you of this once after the upgrade. Keep your existing `handoffFile`. Set `mode` to `auto` as well if you want Stopover to request a card and compact on its own schedule.
 
 In a 45-day review, cards added 2 of 104 tracked details beyond the summaries across 14 compactions. The median card cost was 2,207 output tokens and about 26 seconds. In a separate 48-fact test, the card retained none. Searching the snapshot and transcript after compaction recovered all 48 using about 21K input tokens. These results cover those sessions only.
 
@@ -21,6 +21,8 @@ The snapshot includes recent user messages verbatim, apart from masking and mark
 With cards enabled, each session has its own section in the project note. `/stopover-handoff` verifies the updated section on disk before clearing. Your first message in the new session carries that section as hidden context. A cold-cache handoff can reuse a verified update from the last answer.
 
 ![Terminal demo with handoffCards enabled. Stopover verifies the note before compacting.](assets/demo.gif)
+
+Before Claude Code compacts on its own, Stopover waits up to five seconds for the snapshot. On a slow disk the summary goes ahead and the snapshot finishes in the background, so the reminder still points to it.
 
 Stopover makes no network requests of its own. Snapshots and logs stay under `~/.claude/stopover/`.
 
@@ -135,7 +137,7 @@ Enable `handoffCards` and point `handoffFile` at a note in your vault.
 | `~/.claude/stopover/leases/<session>.json` | Stopover renews the local session lease every five minutes while a job runs. After a crash it expires within 12 minutes. |
 | `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
 
-Stopover masks common credentials and omits Bash commands that reference environment files. Masking can miss unfamiliar formats. Treat snapshots and the original transcript as private.
+Stopover masks common credentials, including API keys from Anthropic, OpenAI, GitHub, Slack, AWS, Google, GitLab, Stripe, Supabase, npm, Hugging Face, SendGrid and Telegram, plus Slack and Discord webhook URLs. It omits Bash commands that reference environment files. Masking can miss unfamiliar formats. Treat snapshots and the original transcript as private.
 
 Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
 
