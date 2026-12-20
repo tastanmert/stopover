@@ -26,6 +26,11 @@ function activity(labels: {
 
 export const messages = {
   tr: {
+    grep: 'Eksik ayrıntıyı tahmin etme, bu dosyada Grep ile ara.',
+    cardsDisabled: 'Oturum notu için /config içinde handoffCards ayarını aç.',
+    compacted: 'özetlendi',
+    snapshotDone: (path: string) => path ? 'Sohbet özetlendi. Yedek ' + path + ' dosyasında.' : 'Sohbet özetlendi. Yedek alınamadı.',
+    modeSaved: { manual: 'Elle özetleme seçildi.', auto: 'Otomatik özetleme seçildi.' },
     context: (n: string, limit: string) => 'Bağlam ' + n + ' / ' + limit,
     over: 'uyarı sınırı geçildi',
     compact: 'Özetle, devam et', handoff: 'Yeni oturuma geç', dismiss: 'Gizle',
@@ -58,6 +63,10 @@ export const messages = {
       (path ? '. Önceki hali: ' + path : '. Önceki hali kaydedilemedi.'),
     backupDone: (path: string) => path ? 'Not doğrulanamadı; sohbet yedek kopyayla özetlendi. Yedek: ' + path + '.'
       : 'Not doğrulanamadı ve yedek alınamadı. Sohbet özetlendi.',
+    pointerDone: (path: string) => 'Sohbet özetlendi. Transkriptin yolu ve boyutu ' + path + ' dosyasında.',
+    leaseError: 'Stopover oturum kilidine erişemedi. İşlem durdu. Elle tekrar deneyebilirsin.',
+    otherProcess: 'Stopover bu oturum için başka bir pencerede çalışıyor.',
+    noBackup: 'Not ve yedek kaydedilemedi. Stopover sohbeti özetlemedi. Claude Code kendi sınırına ulaştığında özetleyecek.',
     gaveUp: 'Otomatik özet üç kez yapılamadı. Özetle, devam et ile elle deneyebilirsin.',
     submitFailed: 'Gönderilemedi, tekrar dene.',
     skipped: (reason: string) => 'Claude Code özeti atladı: ' + reason,
@@ -87,12 +96,17 @@ export const messages = {
     }),
     commands: {
       stopover: 'Durumu ve son kayıtları göster',
-      'stopover-compact': 'Not al, sohbeti özetle, burada devam et',
+      'stopover-compact': 'Sohbeti özetle ve burada devam et',
       'stopover-handoff': 'Not al, yeni oturuma geç',
       'stopover-note': 'Sadece not al, sohbet değişmez',
     },
   },
   en: {
+    grep: 'Do not guess missing details. Use Grep to search this file.',
+    cardsDisabled: 'Enable handoffCards in /config to use session notes.',
+    compacted: 'compacted',
+    snapshotDone: (path: string) => path ? 'Conversation compacted. Snapshot saved at ' + path + '.' : 'Conversation compacted. Backup failed.',
+    modeSaved: { manual: 'Manual compaction selected.', auto: 'Automatic compaction selected.' },
     context: (n: string, limit: string) => 'Context ' + n + ' / ' + limit,
     over: 'past the alert limit',
     compact: 'Compact & continue', handoff: 'Start fresh', dismiss: 'Hide',
@@ -125,6 +139,10 @@ export const messages = {
       (path ? '. Previous version: ' + path : '. Could not save the previous version.'),
     backupDone: (path: string) => path ? 'Could not verify the note. Compacted with the backup at ' + path + '.'
       : 'Could not verify the note or save a backup. Conversation compacted.',
+    pointerDone: (path: string) => 'Conversation compacted. The transcript path and byte count are in ' + path + '.',
+    leaseError: 'Stopover couldn’t access the session lease and stopped. You can retry manually.',
+    otherProcess: 'Stopover is already working on this session in another window.',
+    noBackup: 'Stopover couldn’t save a note or backup, so it skipped compaction. Claude Code will compact at its own limit.',
     gaveUp: 'Auto compaction failed three times. Use Compact & continue to try again.',
     submitFailed: 'Could not send the request. Try again.',
     skipped: (reason: string) => 'Claude Code skipped compaction: ' + reason,
@@ -154,7 +172,7 @@ export const messages = {
     }),
     commands: {
       stopover: 'Show status and recent entries',
-      'stopover-compact': 'Save a note, compact, and continue here',
+      'stopover-compact': 'Compact and continue here',
       'stopover-handoff': 'Save a note and start a fresh session',
       'stopover-note': 'Just save a note; the conversation stays as it is',
     },

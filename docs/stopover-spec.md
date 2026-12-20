@@ -1,8 +1,8 @@
-# Stopover 1.5.0
+# Stopover 2.0.0
 
 ## User actions
 
-In Manual mode (default), a button or command starts each attempt. The alert limit defaults to Auto. The [threshold calculation](design.md#internal-constants) uses measured context and is capped by the engine limits. Settings also offers fixed limits. Settings saves the mode and limit for all sessions.
+In Manual mode (default), a button or command starts each Stopover attempt. Claude Code can still compact on its own. Cards are off by default. Set `handoffCards` to `true` to enable note and handoff actions and include a card in Stopover compactions. The alert limit defaults to Auto. The [threshold calculation](design.md#internal-constants) uses measured context and is capped by the engine limits. Settings also offers fixed limits. Settings saves the mode and limit for all sessions.
 
 | Command | Button | Log kind | Success |
 | --- | --- | --- | --- |
@@ -26,22 +26,24 @@ Pause Auto while waiting for a post-compaction measurement. Require a warm cache
 
 Cancel the wait on typing, human submission or a new main turn. Require idle status, an empty composer and no running tool. Background shells block only handoff. Retry temporary blocks twice at five-minute intervals. After the card turn, poll a busy session after delays of 250 ms, 1 second, 3 seconds and 10 seconds.
 
-Persist `auto` as `{ attempts, nextAt, last }` or null. Retry failed jobs after one minute and five minutes. Stop at three failures with one notice. Retry a dropped automatic submission once after a minute. Ask the user to retry a dropped manual submission. Interruptions cost no attempt. Back off for one minute, then five, with at least ten minutes after an interrupted card turn. Reset on successful compaction, `/clear`, a new session or a drop below the trigger's minimum.
+Persist `auto` as `{ attempts, nextAt, last, retryAtTokens?, noBackupNotified? }` or null. After `skipped:no-backup`, notify once and retry on a new crossing or after 10K tokens of growth from the measurement at the skip. Retry failed jobs after one minute and five minutes. Stop at three failures with one notice. Retry a dropped automatic submission once after a minute. Ask the user to retry a dropped manual submission. Interruptions cost no attempt. Back off for one minute, then five, with at least ten minutes after an interrupted card turn. Reset on successful compaction, `/clear`, a new session or a drop below the trigger's minimum.
 
 ## Card and session boundaries
 
-- Compare notes up to 4 MiB only during main-agent calls targeting the note. Only successful writes count. For Edit, MultiEdit and Write, require each changed block to match the predicted edit. For Bash, require the command to mention the filename and the section heading or its eight-character key.
+Note checks and card turns apply only when cards are enabled.
+
+- Compare notes up to 4 MiB only during main-agent calls targeting the note. Only successful writes count. For Edit and MultiEdit, require each changed block to match the predicted edit. For Bash, require the command to mention the filename and the section heading or its eight-character key.
 - Outside card turns, reuse only sections with the session ID prefix or an already verified key. During a card turn, accept the session ID prefix and stored keys. Save a new key only after verifying the selected block on disk.
 - Parse headings outside YAML and code fences. A heading in the reply must match exactly one eligible change still on disk. If it fails to match, verification fails. For note saves and compaction without a hint, take the last eligible change, excluding new keys added together in one call.
-- Reject Write on a shared note. Deny a predictable Edit or MultiEdit that would overwrite another section. For changes observed after a call, preserve the pre-turn note and warn on the next message. Never write back to the shared file.
-- Prefer the session ID prefix for unchanged sections, followed by the last verified key and then other owned keys. At 95% full, skip the card turn for compaction. Without a card, compact from the snapshot. If it fails, try masked session messages, then keep the summary instructions and any available card or transcript path.
+- Create an empty session heading with a version check only for missing notes. Remove an unused placeholder only if its version still matches. Reject Write on the target note. Deny a predictable Edit or MultiEdit that would overwrite another section. For changes observed after a call, preserve the pre-turn note and warn on the next message. Never restore the shared file automatically.
+- Prefer the session ID prefix for unchanged sections, followed by the last verified key and then other owned keys. At 95% full, skip the card turn for compaction. Without a card, compact from the snapshot. If it fails, try masked session messages, then a transcript pointer. Auto requires a verified update or a backup.
 - Reuse the last answer's verified update for Auto or cold-cache handoff. Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Recheck the unique matching heading and block before every `/clear`. If verification fails, leave the session open. Preserve the paths and any owned card for ten minutes, including after `failed:clear`. Bind only when the source session clears into a different ID. Cancel on resume or fork.
 - Retry transient compaction errors after 5 seconds, 30 seconds and 2 minutes without another card turn. Stop polling for a free session after ten minutes. Show a skip reason and stop. Requeue an expired desktop marker once. Record success if Claude finishes while the user types.
-- Pass `auto`, `precompute` and unmarked `manual` through unchanged. On successful engine compaction, save a snapshot and attach a reminder. Keep the note path even if the save fails. If Claude compacts first, avoid a second summary.
+- Pass `auto`, `precompute` and unmarked `manual` through unchanged. Save the snapshot before forwarding manual or automatic compaction. Skip precomputation and subagents. Only after success attach available paths and a Grep reminder to the first human prompt. Include the note path only with cards enabled. If Claude compacts first, avoid a second summary.
 
 ## Log results
 
-Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript` or `messages`, or `none` if both failed. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
+Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript`, `messages` or `pointer`, or `none` if all failed. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
 
 | Result | Meaning |
 | --- | --- |
@@ -63,7 +65,10 @@ Group entries by `attempt` and ignore malformed JSON lines. Each attempt records
 | `waiting:handoff` | No verified update. Keep the paths for a manual clear. |
 | `card:unchanged`, `card:skipped-full` | An earlier card was available or the context was too full for a new turn. |
 | `card:others-changed-kept` | Other sections changed during a tool call. Preserve the previous version. |
-| `snapshot:fallback`, `snapshot:none` | The backup came from session messages or neither method worked. |
+| `snapshot:fallback`, `snapshot:pointer`, `snapshot:none` | Stopover saved recent messages, saved a transcript pointer or exhausted all backups. |
+| `skipped:other-process` | Another process holds the lease or Stopover could not confirm ownership after the version changed. |
+| `skipped:lease-error` | A storage error prevented Auto from acquiring a lease or stopped a manual or automatic job during a lease check or renewal. Only an acquisition error lets a manual job proceed without a lease. A renewal failure during compaction or `/clear` preserves the result of that call. |
+| `skipped:no-backup` | Auto could not save a backup or verify a new card. |
 | `skipped:interrupted` | The card turn was interrupted. |
 | `auto:gave-up` | The crossing reached three failed attempts. |
 | `failed:compact`, `failed:command`, `failed:timeout` | The summary or desktop command failed, or the queue expired. |

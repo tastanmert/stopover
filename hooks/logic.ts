@@ -1,7 +1,7 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import type { PluginOptions, SessionState, SessionUsage } from 'claude-code'
 import type { StopoverSession } from '../types'
-import type { Job } from './runtime'
+import type { Capture, Job } from './runtime'
 import { messages } from './i18n'
 import type { Language } from './i18n'
 
@@ -14,6 +14,7 @@ export type Settings = {
   mode: 'manual' | 'auto'
   compactAt: number
   autoThreshold: boolean
+  handoffCards: boolean
   handoffFile: string
   invalidHandoffFile?: boolean
 }
@@ -31,6 +32,7 @@ export function settings(options: PluginOptions): Settings {
     language: language === 'en' || language === 'tr' ? language : 'auto',
     compactAt: requested,
     autoThreshold: requested === 0,
+    handoffCards: options.handoffCards === true,
     handoffFile: valid ? path : '',
     ...(raw && !valid ? { invalidHandoffFile: true } : {}),
   }
@@ -155,11 +157,19 @@ Drop raw tool output, resolved debugging, and file contents that can be re-read 
 export const CARD_READY = 'STOPOVER-CARD-READY'
 export const HANDOFF_READY = 'STOPOVER-HANDOFF-READY'
 
-export function cardPrompt(path: string, id: string, n: number | undefined, limit: number, kind: Job['kind'], now: number, focus?: string) {
+function cardStamp(now: number) {
   const date = new Date(now)
   const pad = (n: number) => String(n).padStart(2, '0')
-  const stamp = date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
+  return date.getFullYear() + '-' + pad(date.getMonth() + 1) + '-' + pad(date.getDate()) +
     ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes())
+}
+
+export function cardPlaceholder(id: string, now: number) {
+  return '## ' + cardStamp(now) + ' · Stopover · ' + id.slice(0, 8) + '\n'
+}
+
+export function cardPrompt(path: string, id: string, n: number | undefined, limit: number, kind: Job['kind'], now: number, focus?: string) {
+  const stamp = cardStamp(now)
   return (kind === 'note'
     ? "Update only this session's section in the note at " + path + ". Follow the project's session card format if it has one. "
     : kind === 'manual'
@@ -168,7 +178,7 @@ export function cardPrompt(path: string, id: string, n: number | undefined, limi
     'Otherwise use a section headed `## ' + stamp + ' · <short label> · ' + id.slice(0, 8) +
     '` with: what was done, what is open, the next step, ruled-out approaches, the last working command. Replace only this session\'s section and leave every other part of the file unchanged. ' +
     "Update an existing section in place. Unless the project protocol says otherwise, put a new section immediately before the first `## ` heading in the file. If there is no `## ` heading, append it to the end of the file. " +
-    'Unless that protocol says otherwise, use the Read and Edit (or Write) tools for the note, not shell commands. ' +
+    'Read the note and use Edit to update it. Replace an empty Stopover heading for this session with the completed section. ' +
     'Local time: ' + stamp + '. ' +
     'Measured now: context ' + (n ?? 'unknown') + ' tokens, threshold ' + (Number.isFinite(limit) ? Math.ceil(limit) : 'Claude Code') + '. Use these numbers if you mention size. ' +
     (focus ? 'Keep in focus: ' + focus + '\n' : '') +
@@ -341,7 +351,8 @@ export function previewEdit(text: string, tool: string, input: Record<string, un
   if (!Array.isArray(edits)) return
   for (const edit of edits) {
     const { old_string: from, new_string: to, replace_all: all } = edit ?? {}
-    if (typeof from !== 'string' || !from || typeof to !== 'string') return
+    if (typeof from !== 'string' || typeof to !== 'string') return
+    if (!from) return tool === 'Edit' && text === '' ? to : undefined
     const index = text.indexOf(from)
     if (index >= 0) {
       if (!all && index !== text.lastIndexOf(from)) return
@@ -394,11 +405,13 @@ export function mismatch(card: string, measured?: number) {
   return false
 }
 
-export function instructions(focus: string | undefined, card: string, capture: { path: string; transcript: string; text: string }, previous = false, note = '') {
+export function instructions(focus: string | undefined, card: string, capture: Capture, previous = false, note = '') {
   card = limit(card, 12000, '[truncated, full card in ' + note + ']')
+  const earlier = capture.pointerBytes || !capture.path ? 'Earlier card, may be outdated.' : 'Earlier card, may be outdated; the snapshot below is newer.'
   return (focus ? focus + '\n\n' : '') + SUMMARY +
-    (card ? '\n\n' + (previous ? 'Earlier card, may be outdated; the snapshot below is newer.' : 'Session handoff card:') + '\n' + card : '') +
-    (capture.path ? '\n\nVerbatim state snapshot (newest first, saved at ' + capture.path + '):\n' + capture.text : '') +
+    (card ? '\n\n' + (previous ? earlier : 'Session handoff card:') + '\n' + card : '') +
+    (capture.pointerBytes ? '\n\nTranscript pointer saved at ' + capture.path + ':\n' + capture.text :
+      capture.path ? '\n\nVerbatim state snapshot (newest first, saved at ' + capture.path + '):\n' + capture.text : '') +
     (capture.transcript ? '\n\nFull transcript: ' + capture.transcript + '. If a detail is missing, read it from there instead of guessing.' : '')
 }
 
@@ -407,12 +420,25 @@ function limit(text: string, max: number, suffix = shortened) {
   return text.length <= max ? text : text.slice(0, max - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix
 }
 
+// Quoted values can span lines. Unquoted values include spaces up to the line break.
+const assignmentValue = /(?:"(?:\\[\s\S]|[^"\\])*(?:"|(?![\s\S]))|'(?:\\[\s\S]|[^'\\])*(?:'|(?![\s\S]))|[^\r\n]*)/.source
+const envAssignment = new RegExp(/^([ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*=(?!=)[ \t]*)/.source + assignmentValue, 'gm')
+const upperAssignment = new RegExp(/^([ \t]*(?:export[ \t]+)?[A-Z_][A-Z0-9_]*[ \t]*=(?!=)[ \t]*)/.source + assignmentValue, 'gm')
+const secretAssignment = new RegExp(/^([ \t]*(?:export[ \t]+)?(?=[\w.-]*(?:secret|token|key|password|passwd|pwd|auth|credential))[\w.-]+[ \t]*[=:](?!=)[ \t]*)/.source + assignmentValue, 'gim')
+
 function redact(text: string) {
+  // An explicitly pasted environment file can use arbitrary variable names.
+  const assignment = /(?:^|[^\w])\.env\b/i.test(text) ? envAssignment : upperAssignment
   return text
-    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, '[redacted]')
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{12,}/g, 'Bearer [redacted]')
-    .replace(/(?<![\w-])(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g, '[redacted]')
-    .replace(/(\b\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD)["']?[ \t]*[=:]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"']+)/gi, '$1[redacted]')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]')
+    .replace(/^[ \t]*\x60{3,}(?:dotenv|\.?env)\b[^\n]*\n[\s\S]*?(?:\n[ \t]*\x60{3,}|(?![\s\S]))/gim, '[redacted]')
+    .replace(assignment, '$1[redacted]')
+    .replace(secretAssignment, '$1[redacted]')
+    .replace(/((?:--(?:[\w-]{1,64}-)?(?:token|key|secret|password)|\bauthorization)\b["']?(?:[ \t]*[=:][ \t]*|[ \t]+))(?:Basic[ \t]+|Bearer[ \t]+)?(?:"[^"]*"|'[^']*'|[^\s]+)/gi, '$1[redacted]')
+    .replace(/(\b[a-z][\w+.-]{0,31}:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1[redacted]@')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/(?<![\w-])(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|glpat-[\w-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})/g, '[redacted]')
+    .replace(/((?<![\w-])[\w-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTHORIZATION)["']?[ \t]*[=:]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"']+)/gi, '$1[redacted]')
 }
 
 type Task = { content: string; status: string }
@@ -442,9 +468,25 @@ function updatePlan(plan: Task[], input: Record<string, unknown>) {
   }
 }
 
-export function parseSnapshot(tail: string) {
+export function absolutePath(file: string, cwd: string) {
+  const absolute = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/
+  if (!absolute.test(file) && (!absolute.test(cwd) || /^~[\\/]/.test(file))) return ''
+  const joined = absolute.test(file) ? file : cwd + '/' + file
+  const path = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(joined) ? joined.replace(/\\/g, '/') : joined
+  const root = path.match(/^(?:[A-Za-z]:\/|\/\/|\/)/)![0]
+  const parts: string[] = []
+  for (const part of path.slice(root.length).split('/')) {
+    if (part === '..') parts.pop()
+    else if (part && part !== '.') parts.push(part)
+  }
+  return root + parts.join('/')
+}
+
+export function parseSnapshot(tail: string, cwd = '', home = '') {
+  let omitted = false
   const humans: string[] = []
-  const files = new Set<string>()
+  const edits: { path: string; id?: string }[] = []
+  const failed = new Set<string>()
   const commands: string[] = []
   let todos: Task[] = []
   let desktopPlan = false
@@ -465,6 +507,7 @@ export function parseSnapshot(tail: string) {
     if (row.type === 'user') {
       for (const block of blocks) {
         if (block?.type !== 'tool_result' || !block.tool_use_id) continue
+        if (block.is_error) failed.add(block.tool_use_id)
         const pending = pendingTasks.get(block.tool_use_id)
         if (!pending) continue
         pendingTasks.delete(block.tool_use_id)
@@ -500,11 +543,12 @@ export function parseSnapshot(tail: string) {
       if (human && !row.isCompactSummary && !row.message?.isCompactSummary &&
           !start.startsWith('This session is being continued from a previous conversation') &&
           !row.isMeta && !row.message?.isMeta && text.trim() && (kind === 'composer' || !start.startsWith('Stopover:')) &&
-          !start.startsWith('This session was compacted by Stopover') &&
-          !blocks.some(b => b?.type === 'tool_result')) {
-        if (humans.length) humans[humans.length - 1] = limit(humans.at(-1)!, 2000)
+          !start.startsWith('This session was compacted by Stopover')) {
         humans.push(limit(redact(text), 20000))
-        if (humans.length > 8) humans.shift()
+        if (humans.length > 32) {
+          humans.shift()
+          omitted = true
+        }
       }
       continue
     }
@@ -515,11 +559,14 @@ export function parseSnapshot(tail: string) {
       if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(b.name ?? '')) {
         const path = input.file_path ?? input.notebook_path
         if (typeof path === 'string' && path) {
-          files.delete(path)
-          files.add(path)
+          const file = home && /^~[\\/]/.test(path) ? home + path.slice(1) : path
+          const full = absolutePath(file, typeof row.cwd === 'string' ? row.cwd : cwd)
+          if (full) edits.push({ path: full, id: b.id })
+          else omitted = true
         }
       } else if (b.name === 'Bash' && typeof input.command === 'string') {
-        commands.push(limit(redact(input.command).replace(/\r\n?|\n/g, ' \\n '), 300))
+        const command = /(?:^|[^\w])\.env(?:\b|[.-])/i.test(input.command) ? '[redacted .env command]' : redact(input.command)
+        commands.push(limit(command, 2000))
       } else if (b.id && b.name && ['TaskCreate', 'TaskUpdate', 'mcp__ccd_turn__update_plan', 'update_plan'].includes(b.name)) {
         pendingTasks.set(b.id, { name: b.name, input })
       } else if (b.name === 'TodoWrite' && Array.isArray(input.todos)) {
@@ -528,26 +575,34 @@ export function parseSnapshot(tail: string) {
       }
     }
   }
+  const files = new Set<string>()
+  for (const edit of edits) {
+    if (edit.id && failed.has(edit.id)) continue
+    files.delete(edit.path)
+    files.add(edit.path)
+  }
   assistant = redact(assistant)
-  if (assistant.length > 1500) assistant = shortened + assistant.slice(shortened.length - 1500).replace(/^[\uDC00-\uDFFF]/, '')
+  if (assistant.length > 6000) assistant = shortened + assistant.slice(shortened.length - 6000).replace(/^[\uDC00-\uDFFF]/, '')
   return { humans, files: [...files].slice(-40).map(redact), commands: commands.slice(-15),
+    ...(omitted || files.size > 40 || commands.length > 15 ? { omitted: true } : {}),
     todos: [...todos, ...created.values()].map(t => redact('[' + t.status + '] ' + t.content)),
     assistant }
 }
 
-export function snapshotMarkdown(tail: string) {
-  const { humans, files, commands, todos, assistant } = parseSnapshot(tail)
+export function snapshotMarkdown(tail: string, cwd = '', partial = false, home = '') {
+  const { humans, files, commands, todos, assistant, omitted } = parseSnapshot(tail, cwd, home)
   const latest = humans.pop()
   const sections = [
     ['Latest user message', latest],
-    ['Tasks', todos.join('\n')],
+    ['Open tasks', todos.filter(task => !/^\[(completed|deleted|cancelled|canceled)\]/.test(task)).join('\n')],
     ['Last assistant reply', assistant],
     ['Earlier user messages (newest first)', humans.reverse().join('\n\n')],
     ['Files edited (newest first)', files.reverse().join('\n')],
     ['Bash commands (newest first)', commands.reverse().map(command => '- ' + command).join('\n')],
   ].filter(([, text]) => text).map(([title, text]) => ({ title: '## ' + title + '\n', text: text! }))
   if (!sections.length) throw Error('Empty snapshot')
-  let budget = 24000 - sections.reduce((n, s) => n + s.title.length + 2, 0)
+  const prefix = partial || omitted ? shortened + '\n\n' : ''
+  let budget = 64000 - prefix.length - sections.reduce((n, s) => n + s.title.length + 2, 0)
   // Keep the latest request intact. Trim the oldest messages before other sections.
   budget -= latest?.length ?? 0
   const rest = sections.slice(latest ? 1 : 0)
@@ -558,8 +613,12 @@ export function snapshotMarkdown(tail: string) {
   }
   const bySize = rest.sort((a, b) => a.text.length - b.text.length)
   for (const [i, section] of bySize.entries()) {
-    section.text = limit(section.text, Math.floor(budget / (bySize.length - i)))
+    const max = Math.floor(budget / (bySize.length - i))
+    if (section.title.startsWith('## Files') && section.text.length > max) {
+      const end = section.text.lastIndexOf('\n', max - shortened.length - 1)
+      section.text = (end < 0 ? '' : section.text.slice(0, end + 1)) + shortened
+    } else section.text = limit(section.text, max)
     budget -= section.text.length
   }
-  return sections.map(s => s.title + s.text).join('\n\n') + '\n'
+  return prefix + sections.map(s => s.title + s.text).join('\n\n') + '\n'
 }

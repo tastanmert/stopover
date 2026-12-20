@@ -1,11 +1,15 @@
-# Stopover 1.5.0 design
+# Stopover 2.0.0 design
 
-Stopover saves a session note on request. Auto mode saves a note and requests compaction at the alert limit or after a long idle period. Stopover records a snapshot and prepares a reminder when the engine compacts a conversation.
+The default path saves a local Markdown snapshot at the start of compaction. Claude Code or the user chooses when to compact. After success, the first human prompt carries a short reminder linking to the snapshot and the transcript.
+
+In 14 compactions from a 45-day review, cards raised coverage from 42 to 44 of 104 tracked details. Neither the summaries nor the cards preserved any of the 13 complete edit paths or 40 exact commands. Of 94 plugin prompts, 18 arrived during ongoing work. In a separate test, four summaries of one session retained 8, 0, 4 and 48 facts out of 48. The second contained 16 invented details. The card retained none of the 48 facts. A snapshot plus Grep recovered all 48 at about 21K input tokens. The test measured recall. Overall task success remains unmeasured.
+
+Upgrade from 1.x by setting `handoffCards: true` to restore the note workflow. A saved `mode: "auto"` still schedules compaction independently. Switch to `manual` to leave timing to the engine and user.
 
 ## Principles
 
 1. Pass engine compactions through unchanged. For a `session.compact` event with an `auto` or `precompute` trigger, or a `manual` trigger without a Stopover marker, call `next(e)` with the original event. Adding instructions to these compactions makes the engine discard its precomputed summary ("ready summary no longer fits").
-2. Stopover hands off a session only after a card is verified on disk. For compaction it uses the best card it can verify, and falls back to the snapshot alone.
+2. Stopover hands off a session only after a card is verified on disk. Only the opt-in card workflow sends a snapshot and any verified card to the summarizer.
 3. Stopover uses the current Claude Code session and makes no network requests of its own.
 4. Each Stopover message visible in the chat is a single line in the user's language. The model receives detailed instructions as hidden context.
 5. Keep user settings to a minimum and use fixed internal rules.
@@ -15,7 +19,8 @@ Stopover saves a session note on request. Auto mode saves a note and requests co
 | Key | Type | Default | Behavior |
 |---|---|---|---|
 | `meter` | string `threshold` \| `always` | `threshold` | Controls whether to show the plain context row. |
-| `mode` | string `manual` \| `auto` | `manual` | Only `auto` schedules notes followed by compaction. Unknown values fall back to `manual`. |
+| `mode` | string `manual` \| `auto` | `manual` | Only `auto` schedules compaction. Unknown values fall back to `manual`. |
+| `handoffCards` | boolean | `false` | Only literal `true` enables card prompts and shared note handling. A saved path alone has no effect. |
 | `compactAt` | number | 0 | Zero selects an automatic limit. A positive safe integer requests a fixed limit. If the engine passes a string, `settings()` converts it to a number only if it consists entirely of digits. Stopover computes the effective threshold using the rules below. |
 | `handoffFile` | string | empty | An absolute path or a home-relative path starting with `~`. Stopover expands `~` using `HOME`, then `USERPROFILE` if `HOME` is unset. If the path is empty or invalid, including `~user/`, Stopover asks Claude to write `~/.claude/stopover/notes/<project>-<hash>.md`. It replaces characters matching `[^A-Za-z0-9._-]` in the project name with `-` and uses `root` for an empty name. A short hash of the full working directory distinguishes projects with the same name. |
 | `language` | string `auto` \| `en` \| `tr` | `auto` | In `auto`, Stopover uses `tr` if the `language` field in `~/.claude/settings.json` is `tr`, `tr-TR`, `turkish`, or `türkçe`, ignoring case. It uses `en` if it cannot read the setting or the setting specifies another language. |
@@ -41,17 +46,23 @@ Claude Code can skip a plugin's own hooks on re-entry. Stopover depends on `stop
 
 ### 1. Banner (AbovePrompt)
 
-At or above the effective threshold the row shows `Context 312K / 250K · past the alert limit` or `Bağlam 312K / 250K · uyarı sınırı geçildi`. While idle it offers Compact & continue and Start fresh. Hide dismisses the row until the next threshold crossing. Sending a regular message also dismisses it. With `meter` set to `always`, a plain row and Settings remain visible below the threshold or after dismissal. The row stays hidden immediately after compaction.
+At or above the effective threshold the row shows `Context 312K / 250K · past the alert limit` or `Bağlam 312K / 250K · uyarı sınırı geçildi`. While idle it offers Compact & continue. Cards enable Start fresh. Hide dismisses the row until the next threshold crossing. Sending a regular message also dismisses it. With `meter` set to `always`, a plain row and Settings remain visible below the threshold or after dismissal. The row stays hidden immediately after compaction.
 
 Settings toggles the panel for this session. Each available row after the main row shows the next item.
 
-1. Alert offers Auto, 150K, 250K, 400K and 600K. The context row shows the calculated limit when Auto is selected. The saved limit is selected. Dimmed presets show the model's maximum when pressed. While idle, Just save a note shares this row or takes the next row on narrow screens.
+1. Alert offers Auto, 150K, 250K, 400K and 600K. The context row shows the calculated limit when Auto is selected. The saved limit is selected. Dimmed presets show the model's maximum when pressed. With cards enabled and Claude idle, Just save a note shares this row or takes the next row on narrow screens.
 2. Mode offers Manual and Auto. The selected button uses the primary variant.
 3. History shows up to three outcomes with local times, newest first. The after count uses `contextAfter` when available and falls back to `tokensAfter`. The panel caches the list for 30 seconds and invalidates it on each log write.
 
 Stopover finds the `compactAt` and `mode` rows by key and provider in `$.config.list()` and writes the selected key with `$.config.set()` for all sessions. A refusal leaves the value in place and displays the reason. A successful write can reload the plugin. The panel state, background shell IDs and pending confirmation live in session memory across reloads. The first activation to claim the confirmation shows it once.
 
 The transcript stores `cardKeys`, `lastVerifiedKey`, `afterCompact`, `lastCompactAfter`, automatic retry state and reminders. Read a legacy `cardKey` into the set and count `autoNoted: true` as one attempt. A legacy session mode cannot override the plugin setting.
+
+Each job tries to claim `~/.claude/stopover/leases/<session>.json` with `ifVersion`. The lease identifies the owner and attempt. It expires after 12 minutes and renews every five minutes. A competing job logs `skipped:other-process`. If release failed, the same process can reclaim its inactive lease with `ifVersion`.
+
+Only a storage error during acquisition lets a manual job start without a lease. Auto logs `skipped:lease-error` and stops. After acquisition, a storage error during a check or renewal stops either kind of job. If compaction or `/clear` is already running, Stopover preserves the result and checks the recorded error before any retry.
+
+Stopover checks the file version first so a partial read during renewal cannot invalidate a matching lease. It checks ownership after the last note read before `/clear` and renews a lease with less than a minute left. Release uses the last version the owner wrote.
 
 ### Automatic notes and compaction
 
@@ -66,24 +77,25 @@ Typing, submitting a message or starting another main turn cancels the timer. Re
 
 User interruptions leave the count alone. Wait one minute after the first interruption and five after the next. Once a card turn has actually started, interrupting it also sets a ten-minute minimum before another automatic card turn. Esc logs `skipped:interrupted`.
 
-Both timers use `kind: auto-compact`. When the triggering answer updated its own section during a tool call, reuse the block after checking it again. Otherwise ask for a card. Auto never invokes `/clear`.
+Both timers use `kind: auto-compact`. With cards disabled, proceed directly to compaction after saving a backup. With cards enabled, when the triggering answer updated its own section during a tool call, reuse the block after checking it again. Otherwise ask for a card only if a backup exists. Auto never invokes `/clear`.
 
 ### 2. Commands
 
-- `/stopover` shows context size and the effective limit, followed by the mode, note path and up to five recent entries with local dates and times.
-- `/stopover-note` and Just save a note start a `note` job. Stopover checks ownership and verifies the card, remembers the section key and logs `saved:note`. An unchanged section logs `saved:unchanged`. A missing section or incomplete reply logs `failed:note`. The job skips the snapshot and leaves the conversation open. A background shell can keep running.
-- `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) compacts with the best available card and backup.
+- `/stopover` shows context size and the effective limit, followed by the mode, the note path if enabled and up to five recent entries with local dates and times.
+- With cards disabled, `/stopover-note` and `/stopover-handoff` point to the setting and return without starting a job.
+- With cards enabled, `/stopover-note` and Just save a note start a `note` job. Stopover checks ownership and verifies the card, remembers the section key and logs `saved:note`. An unchanged section logs `saved:unchanged`. A missing section or incomplete reply logs `failed:note`. The job skips the snapshot and leaves the conversation open. A background shell can keep running.
+- `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) saves a snapshot and passes only the optional focus to the summarizer by default. With cards enabled it includes the best available card and backup.
 - `/stopover-handoff` normally writes the card following the project's closing protocol. After verification, it runs `/clear`. It runs only when a person typed it: in the terminal, over Remote Control, or in an Agent SDK host such as the desktop app. Task notifications, schedules, other sessions and plugins get `cancelled`.
 
 Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Always check for a unique matching heading before `/clear`. Read and compare the block immediately before each command, after preparing the reminder. If the ID stays unchanged, check again at 0.5, 1.5 and 3 seconds from the first call. When verification fails, leave the session open and log `waiting:handoff`. If the command fails, log `failed:clear`. Keep the note path, available backup path and any owned section for ten minutes in either case.
 
 Bind a pending reminder to a different session ID only on a start event with source `clear`, including `classic.SessionStart` after a user types `/clear`. Only a clear of the source session qualifies. Resume and fork cancel the pending handoff. The ten minutes start when the reminder is prepared. A late manual clear consumes a waiting reminder without logging a second outcome. Attach the reminder as hidden context on the first user prompt. Keep it if the host drops the prompt or strips the context.
 
-### 3. Card turn
+### 3. Card turn (opt-in)
 
 A requested action checks for active tools and unsent text. Stopover tracks background shells through Bash and `classic.Stop`. On a cold cache, handoff may reuse a unique section updated during the last completed main turn if its block still matches the same session and path.
 
-Only Claude writes the note, including the initial file. An unreadable file or an iCloud placeholder skips the card request. A note-only job reports why verification failed. Handoff waits and compaction continues with the backup.
+Before the card turn, Stopover conditionally creates a heading with an empty body only if the note is missing. A version conflict forces a reread. Remove an unused placeholder only at the version returned on creation. Claude fills the section with Edit. An empty heading never counts as a card. An unreadable file or an iCloud placeholder skips the card request. A note-only job reports why verification failed. Handoff waits and compaction continues with the backup.
 
 Stopover submits the card prompt with `$.prompt.submit({ text, consent })`. The `text` field is a single line in the user's language. Bind the first turn containing that line, even when the host prefixes it with a command.
 
@@ -108,19 +120,21 @@ The instructions are generic and contain no project-specific names.
 
 Accept backticks, fenced replies and trailing prose. If the reply names a heading, exactly one eligible block on disk must match it. Otherwise verification fails. Only compaction and note saves may use the last eligible change when the heading is missing. Protect the YAML front matter as shared content. Ignore a leading BOM and headings inside fenced code. A level-one heading ends a card. Every level-two heading starts a section, even without a hexadecimal key. Normalize line endings and trailing spaces for comparisons.
 
-The session owns its eight-character ID prefix and keys verified during Stopover card turns. For Edit, Write or MultiEdit targeting the note, predict the result from the input and count only changed blocks that match the prediction on disk. If the edit cannot be predicted, it establishes no ownership. A Bash command must mention the filename and either the section heading or its eight-character key. Ignore denied, failed and read-only calls. Reuse the previous read when the file version, size and modification time match. Skip unreadable files and files larger than 4 MiB.
+The session owns its eight-character ID prefix and keys verified during Stopover card turns. For Edit or MultiEdit targeting the note, predict the result from the input and count only changed blocks that match the prediction on disk. If the edit cannot be predicted, it establishes no ownership. A Bash command must mention the filename and either the section heading or its eight-character key. Ignore denied, failed and read-only calls. Reuse the previous read when the file version, size and modification time match. Skip unreadable files and files larger than 4 MiB.
 
 Outside card turns, only changes to already owned keys qualify for reuse. During a card turn, a new key must have been absent at the start of the turn. If one call adds several new keys, the reply must identify one of them by its exact heading to claim it. Persist only the key of the selected, verified block. Changing a foreign section's time cannot establish ownership. Match unchanged siblings before examining duplicate keys. Keep the changed blocks across successive tool calls so a separate heading fix still qualifies. Ignore changes between calls. A section without a key never enters the summary.
 
-Reject full-file Write when any section belongs to another session or has no known owner. During a card turn, preview Edit and MultiEdit when possible. Deny damage to another section and name it so Claude can correct the call. For changes that reach disk, including shell writes and concurrent archiving, save the original note once as `snapshots/<session>/note-before-<time>.md`. Log `card:others-changed-kept` and attach the affected titles and backup path to the next user message. Never restore the shared file automatically.
+Reject Write on the note, including calls from subagents. During a card turn, preview Edit and MultiEdit when possible. Deny damage to another section and name it so Claude can correct the call. For changes that reach disk, including shell writes and concurrent archiving, save the original note once as `snapshots/<session>/note-before-<time>.md`. Log `card:others-changed-kept` and attach the affected titles and backup path to the next user message. Never restore the shared file automatically.
 
 ### 4. Compact & continue
 
-Save a snapshot first. The last 4 MiB of the transcript supply up to 24,000 characters, with common secrets masked before trimming. If reading or saving fails, try up to 32 recent session messages through the same masking and size limits (`snapshot:fallback`). If both fail, log `snapshot:none`. Keep the summary instructions and any verified card, along with the transcript path if available.
+Save a snapshot first. Read the last 4 MiB of JSONL. Use the working directory on each edit record or the session directory to resolve relative paths. Skip tool output and file bodies. Keep up to 32 human messages (20,000 characters each), 40 distinct edit paths and 15 Bash commands (2,000 characters each). Include open tasks and the tail of the last assistant reply (6,000 characters). Mask common secrets before clipping. Omit commands referencing `.env` files. Mark truncated text and limit the Markdown to 64,000 characters, keeping the latest request first.
+
+If reading or saving fails, try up to 32 recent session messages through the same masking and size limits (`snapshot:fallback`). If both fail, save the transcript path, byte count and timestamp as a Markdown pointer (`snapshot:pointer`). Before compaction, check that the pointer still names the session’s regular transcript file and that its size covers the recorded byte count. Retry the backup chain if the check fails. Log `snapshot:none` when all methods fail. Without a verified update or backup, Auto stops with `skipped:no-backup`. Manual compaction can proceed even if no backup succeeds.
 
 Keep all snapshots up to 24 hours old and the newest five older snapshots per session. Exclude `note-before` files from the count. Remove backups older than 14 days unless a reminder or pending handoff references them.
 
-Use a verified changed block first. For `card:unchanged`, prefer a nonempty section matching the session ID prefix. Then try `lastVerifiedKey` before the other owned keys. Without one, omit the card entirely. At 95% of the window skip the model turn (`card:skipped-full`). Recheck the selected block and backup before sending instructions, including on desktop. Log `compacted:summarizer` with `card` set to `verified`, `previous` or `snapshot`.
+With cards enabled, use a verified changed block first. For `card:unchanged`, prefer a nonempty section matching the session ID prefix. Then try `lastVerifiedKey` before the other owned keys. Without one, omit the card entirely. At 95% of the window skip the model turn (`card:skipped-full`). Recheck the selected block and backup before sending instructions, including on desktop. Log `compacted:summarizer` with `card` set to `verified`, `previous` or `snapshot`.
 
 Include up to 12,000 characters of the card, counting the link to the full note if truncated. Ask for the current card verbatim at the end of the summary. Mark earlier cards as background. After compaction, attach the available paths to the next user message as in section 5.
 
@@ -130,7 +144,9 @@ For a known desktop incompatibility, queue `/compact stopover-<n>-<n>`. Only a m
 
 ### 5. Engine compactions
 
-For `auto` and unmarked `manual` events, Stopover reads the transcript and prepares a snapshot in memory. It then passes the event unchanged to `next(e)`. Only after successful compaction does it write the snapshot to `~/.claude/stopover/snapshots/<session>/<zaman>.md` and add this hidden reminder to the next user message. "This session was compacted. Snapshot: `<path>`. Handoff note: `<path>`. Full transcript: `<path>`. Read them before guessing a missing detail." Stopover passes `precompute` straight to `next(e)`. Keep the note and transcript paths even if the backup fails. Save the reminder before logging the result.
+For main-session `auto` and unmarked `manual` events, the pre-compaction step runs in `session.compact` before `next(e)`. Write and verify the snapshot under `~/.claude/stopover/snapshots/<session>/` before forwarding the original event. Use the same fallback chain as section 4, taking the last 32 event messages when available. Stopover's own requests already saved a backup in section 4. Pass `precompute` and subagent events through untouched.
+
+A skip or failure leaves the snapshot on disk without a reminder. After success, save the reminder before logging the result. Include available paths even if one backup failed. Include the note path only with cards enabled. The English reminder ends with “Do not guess missing details. Use Grep to search this file.” Keep the reminder until a human prompt carries it successfully.
 
 Cancel a card only before submission. Keep a submitted card attached while waiting for its turn to start. When the engine compacts during a card turn in the same session, Stopover keeps the card and verifies the answer as usual. Handoff continues to `/clear`. Just save a note reports the verification result. Compact & continue and Auto skip the snapshot recheck and log `saved:engine-compacted` once the card passes verification. A successful main-session compaction by the engine or another plugin cancels a pending or queued summary with `compacted:by-other`. Late callbacks cannot log a second outcome.
 

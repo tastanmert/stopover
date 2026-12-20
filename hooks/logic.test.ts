@@ -70,8 +70,8 @@ test('Panelin üst sınırı kayıtlı eşikten bağımsızdır', () => {
 })
 
 test('Ayar varsayılanları ve dil seçimi', () => {
-  expect(defaults).toEqual({ meter: 'threshold', mode: 'manual', compactAt: 0, autoThreshold: true, language: 'auto', handoffFile: '' })
-  const config = { meter: 'always', mode: 'auto', compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
+  expect(defaults).toEqual({ meter: 'threshold', mode: 'manual', handoffCards: false, compactAt: 0, autoThreshold: true, language: 'auto', handoffFile: '' })
+  const config = { meter: 'always', mode: 'auto', handoffCards: true, compactAt: 125000, language: 'tr', handoffFile: '/work/note.md' }
   expect(settings(config)).toEqual({ ...config, autoThreshold: false })
   expect(settings({ compactAt: -1, language: 'fr', handoffFile: 'test' })).toEqual({ ...settings({ compactAt: 250000 }), invalidHandoffFile: true })
   for (const v of ['tr', 'TR', 'Turkish', 'TURKISH', 'TÜRKÇE', ' Türkçe ']) expect(detectLanguage(v)).toBe('tr')
@@ -153,13 +153,13 @@ test('Yüzde 25 dahil, daha büyük sapma kayda girer', () => {
   expect(mismatch('0.501m', 400000)).toBe(true)
 })
 
-test('Kesik satır, araç sonuçları, bakım, meta ve dosya içerikleri görüntüye girmez', () => {
+test('Araç sonucuyla aynı kayıttaki kullanıcı metni korunur, sonuç ve meta içerik atılır', () => {
   const user = (content: unknown, isMeta = false) => ({ type: 'user', isMeta, message: { content } })
   const tool = (name: string, input: unknown) => ({ type: 'tool_use', name, input })
   const text = (text: string) => ({ type: 'text', text })
   const rows = [
     user('  İlk\nmesaj  '), user([text('ikinci'), text('satır')]), user('meta', true),
-    user([text('gizli'), { type: 'tool_result', content: 'çıktı' }]), user('Stopover: bakım'),
+    user([text('ek istek'), { type: 'tool_result', content: 'çıktı' }]), user('Stopover: bakım'),
     { type: 'attachment', message: { content: 'dosya' } },
     { type: 'assistant', message: { content: 'eski' } },
     { type: 'assistant', message: { content: [
@@ -173,7 +173,7 @@ test('Kesik satır, araç sonuçları, bakım, meta ve dosya içerikleri görün
     ] })] } },
   ]
   const parsed = parseSnapshot('kesik"}\n' + rows.map(row => JSON.stringify(row)).join('\n'))
-  expect(parsed).toEqual({ humans: ['  İlk\nmesaj  ', 'ikinci\nsatır'], files: ['/b', '/a', '/c'], commands: ['pwd'],
+  expect(parsed).toEqual({ humans: ['  İlk\nmesaj  ', 'ikinci\nsatır', 'ek istek'], files: ['/b', '/a', '/c'], commands: ['pwd'],
     todos: ['[in_progress] test', '[pending] yaz'], assistant: 'son' })
 })
 
@@ -183,26 +183,25 @@ test('Görüntü son kayıtları ve Markdown sınırlarını korur', () => {
     lines.push(JSON.stringify({ type: 'user', message: { content: String(i) + 'a'.repeat(2100) } }),
       JSON.stringify({ type: 'assistant', message: { content: [
         { type: 'tool_use', name: 'Write', input: { file_path: '/' + i } },
-        { type: 'tool_use', name: 'Bash', input: { command: String(i) + 'x'.repeat(320) } },
+        { type: 'tool_use', name: 'Bash', input: { command: String(i) + 'x'.repeat(2100) } },
       ] } }))
   }
   lines.push(JSON.stringify({ type: 'assistant', message: { content: 'y'.repeat(1600) + 'son' } }))
   const tail = lines.join('\n')
   const result = parseSnapshot(tail)
-  expect(result.humans).toHaveLength(8)
-  expect(result.humans[0]?.slice(0, 2)).toBe('37')
-  expect(result.humans[0]).toHaveLength(2000)
-  expect(result.humans[0]?.endsWith('[truncated, full text in transcript]')).toBe(true)
+  expect(result.humans).toHaveLength(32)
+  expect(result.humans[0]).toBe('13' + 'a'.repeat(2100))
   expect(result.files).toHaveLength(40)
   expect(result.files[0]).toBe('/5')
   expect(result.commands).toHaveLength(15)
-  expect(result.commands[0]).toHaveLength(300)
+  expect(result.commands[0]).toHaveLength(2000)
   expect(result.commands[0]?.slice(0, 2)).toBe('30')
   const marker = '[truncated, full text in transcript]'
   expect(result.commands[0]?.endsWith(marker)).toBe(true)
-  expect(result.assistant).toBe(marker + 'y'.repeat(1497 - marker.length) + 'son')
+  expect(result.assistant).toBe('y'.repeat(1600) + 'son')
   const text = snapshotMarkdown(tail)
-  expect(text.length <= 24000).toBe(true)
+  expect(text.length <= 64000).toBe(true)
+  expect(text).toContain(marker)
   expect(text).toContain('/44')
   expect(text).toContain('son')
 })
@@ -262,15 +261,26 @@ test('Masaüstü görevleri tam liste geldikten sonra sırayla ilerler', () => {
     .toEqual(['[completed] A', '[in_progress] B', '[pending] C'])
 })
 
-test('Görüntü son isteğe öncelik verir, görev sırasını ve komut başına bir satırı korur', () => {
+test('Görüntü son isteğe öncelik verir, açık görevleri ve çok satırlı komutları korur', () => {
   const text = snapshotMarkdown([userRow('ilk'), userRow('ikinci'), userRow('son'),
     planRow({ items: [{ content: 'A', status: 'completed' }, { content: 'B', status: 'pending' }] }),
     assistantRow({ type: 'text', text: 'yanıt' }, toolUse('Edit', { file_path: '/a' }), toolUse('Edit', { file_path: '/b' }),
       toolUse('Bash', { command: 'pwd' }), toolUse('Bash', { command: 'bir\r\niki\nüç' }))].join('\n'))
-  expect(text).toBe(['## Latest user message\nson', '## Tasks\n[completed] A\n[pending] B',
+  expect(text).toBe(['## Latest user message\nson', '## Open tasks\n[pending] B',
     '## Last assistant reply\nyanıt', '## Earlier user messages (newest first)\nikinci\n\nilk',
-    '## Files edited (newest first)\n/b\n/a', '## Bash commands (newest first)\n- bir \\n iki \\n üç\n- pwd'].join('\n\n') + '\n')
+    '## Files edited (newest first)\n/b\n/a', '## Bash commands (newest first)\n- bir\r\niki\nüç\n- pwd'].join('\n\n') + '\n')
   expect(snapshotMarkdown(userRow('tek'))).toBe('## Latest user message\ntek\n')
+})
+
+test('Dosya adı olmadan yapıştırılan gizli atamaların değeri bütünüyle maskelenir', () => {
+  const fields = ['CONFIG_VALUE=', 'export AD=', '  export myTokenValue = ', 'client_secret=',
+    'apiKeyId: ', 'db.password.current: ', 'passwd_hash: ', 'userPwd: ', '  authHeader: ',
+    'credentials: ', 'Authorization: ']
+  const normal = 'x = 5\nconst a = b\nconfig: normal\nX == 5'
+  const input = fields.map(key => key + 'demo marker phrase').join('\r\n') +
+    '\nAPP_NAME="demo \\"marker\\" phrase"\nsecretValue=\'demo\nmarker phrase\'\nAuthorization: Bearer demo\n' + normal
+  expect(parseSnapshot(userRow(input)).humans).toEqual([fields.map(key => key + '[redacted]').join('\r\n') +
+    '\nAPP_NAME=[redacted]\nsecretValue=[redacted]\nAuthorization: [redacted]\n' + normal])
 })
 
 test('Görüntü gizli bilgi biçimlerini maskeler, normal metni korur', () => {
@@ -283,7 +293,7 @@ test('Görüntü gizli bilgi biçimlerini maskeler, normal metni korur', () => {
   }
   expect(snapshotMarkdown(userRow('Bearer aBcD1234+./~=-'))).toContain('Bearer [redacted]')
   for (const key of ['MY_API_KEY', 'Key', 'auth_token', 'Secret', 'password', 'PaSsWd', 'pwd']) {
-    expect(snapshotMarkdown(userRow(key + '=abc123 ' + key + ': "iki kelime" son')))
+    expect(snapshotMarkdown(userRow('ön ' + key + '=abc123 ' + key + ': "iki kelime" son')))
       .toContain(key + '=[redacted] ' + key + ': [redacted] son')
   }
   const normal = 'stopover-compact skip /work/mod/hooks/logic.ts risk-assessment-template-file task-' + token
@@ -463,12 +473,12 @@ test('Composer isteği korunur, özet satırları elenir', () => {
   expect(parseSnapshot(tail).humans).toEqual(['Stopover: istek'])
 })
 
-test('24 bin karakter içinde son 20 bin karakterlik istek tam kalır', () => {
+test('64 bin karakter içinde son 20 bin karakterlik istek tam kalır', () => {
   const latest = 'a'.repeat(19997) + 'son'
-  const earlier = Array.from({ length: 7 }, (_, i) => userRow(String(i) + 'b'.repeat(2100)))
+  const earlier = Array.from({ length: 7 }, (_, i) => userRow(String(i) + 'b'.repeat(9000)))
   const tail = [...earlier, userRow(latest), planRow({ items: [{ content: 'görev', status: 'pending' }] })].join('\n')
   const text = snapshotMarkdown(tail)
-  expect(text.length <= 24000).toBe(true)
+  expect(text.length <= 64000).toBe(true)
   expect(text).toContain(latest)
   expect(text).toContain('6bbb')
   expect(text).not.toContain('0bbb')
@@ -555,4 +565,65 @@ test('Özet sonrası ölçüm, sınırlar ve bilinmeyen süre', () => {
   expect(threshold(u, defaults, undefined, 0, { ...state, pendingLimit: 500000 })).toBe(500000)
   expect(threshold(usage(900000), defaults)).toBe(500000)
   expect(threshold(u, settings({ compactAt: 600000 }), undefined, 0, state)).toBe(600000)
+})
+
+test('Yalnız açık kart tercihi not yazmayı etkinleştirir', () => {
+  for (const handoffCards of [false, 'false', 'true', 1]) expect(settings({ handoffCards }).handoffCards).toBe(false)
+  expect(settings({ handoffCards: true }).mode).toBe('manual')
+  expect(settings({ mode: 'auto', handoffFile: '/work/note.md' }).handoffCards).toBe(false)
+})
+
+test('Görüntü göreli yolları işlem dizininden çözer, eski mesajın boşluklarını korur', () => {
+  const request = '  ilk\n' + 'ö'.repeat(3100) + '  '
+  const text = snapshotMarkdown([userRow(request), userRow('son'),
+    JSON.stringify({ cwd: '/tmp/work/sub', type: 'assistant', message: { content: [
+      toolUse('Edit', { file_path: '../src/./file.ts' }), toolUse('Write', { file_path: '/other/file.ts' }),
+      toolUse('NotebookEdit', { notebook_path: 'book.ipynb' }),
+    ] } }),
+    assistantRow(toolUse('MultiEdit', { file_path: 'dir/file.ts' }), toolUse('Write', { file_path: '~/local' })),
+  ].join('\n'), '/project', false, '/home/test')
+  expect(text).toContain('/home/test/local')
+  for (const value of [request, '/tmp/work/src/file.ts', '/other/file.ts', '/tmp/work/sub/book.ipynb', '/project/dir/file.ts']) {
+    expect(text).toContain(value)
+  }
+})
+
+test('POSIX dosya adındaki ters eğik çizgi korunur, Windows yolları dönüştürülür', () => {
+  const edits = (...paths: string[]) => assistantRow(...paths.map(file_path => toolUse('Edit', { file_path })))
+  expect(parseSnapshot(edits('/tmp/a\\b', 'src/c\\d', 'D:\\dir\\file', '\\\\host\\share\\file'), '/work').files)
+    .toEqual(['/tmp/a\\b', '/work/src/c\\d', 'D:/dir/file', '//host/share/file'])
+  expect(parseSnapshot(edits('src\\file'), 'C:\\work').files).toEqual(['C:/work/src/file'])
+})
+
+test('Hatalı veya reddedilen Edit ve Write dosya sırasını değiştirmez', () => {
+  const rows = [
+    taskRows('1', 'Edit', { file_path: '/a' }), taskRows('2', 'Write', { file_path: '/b' }),
+    taskRows('3', 'Write', { file_path: '/failed' }, true, 'disk error'),
+    taskRows('4', 'Edit', { file_path: '/a' }, true, 'User rejected'),
+    taskRows('5', 'Edit', { file_path: '/denied' }, true, 'User rejected'),
+  ]
+  expect(parseSnapshot(rows.join('\n')).files).toEqual(['/a', '/b'])
+})
+
+test('Görüntü ortam dosyası içeriğini ve gizli komut seçeneklerini saklamaz', () => {
+  const fence = '\x60\x60\x60'
+  const text = snapshotMarkdown([
+    userRow('.env.local\ncustom_name=hidden value\nexport DB_HOST="hidden value"\nFOO=hidden\n' + fence + 'dotenv\nother=hidden\n' + fence),
+    userRow('Authorization: Basic hidden\npostgres://user:hidden@host/db'),
+    assistantRow(toolUse('Bash', { command: 'echo hidden > .env.production' }),
+      toolUse('Bash', { command: 'deploy --api-key "hidden value" --token hidden' }),
+      toolUse('Write', { file_path: '/work/.env', content: 'other=hidden' }),
+      { type: 'text', text: '-----BEGIN PRIVATE KEY-----\nhidden' }),
+  ].join('\n'))
+  expect(text).not.toContain('hidden')
+  expect(text).toContain('/work/.env')
+  expect(text).toContain('deploy --api-key [redacted] --token [redacted]')
+})
+
+test('Mesaj sayısı sınırı kısa metinlerde de görünür', () => {
+  const rows = Array.from({ length: 33 }, (_, i) => userRow('request ' + i))
+  const text = snapshotMarkdown(rows.join('\n'))
+  expect(text).toContain('[truncated, full text in transcript]')
+  expect(text).not.toContain('request 0')
+  expect(text).toContain('request 32')
 })

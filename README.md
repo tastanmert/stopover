@@ -1,18 +1,28 @@
-# Stopover 1.5.0
+# Stopover 2.0.0
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
-Stopover asks Claude Code to keep a Markdown note for each session. You can save the note and keep working, compact the conversation or start a fresh session. Only a verified note lets Stopover clear the conversation.
+Stopover saves a searchable Markdown snapshot just before Claude Code compacts the conversation. Your next message gives Claude the snapshot path and the full transcript path as hidden context. A short reminder tells Claude to use Grep when a detail is missing.
 
-![Stopover in a terminal session: the row above the prompt passes the threshold, /stopover-compact writes the session note, checks it and compacts the conversation](assets/demo.gif)
+Claude Code decides when to compact unless you run `/compact` yourself or opt into Stopover's Auto mode. The default setup makes no extra model call and leaves shared notes alone.
 
-## What you get
+## Upgrading from 1.x
 
-- Each session keeps one section in the note: what was done, what is still open, the next step, approaches that were ruled out, and the last command that worked. Sessions sharing a note use separate sections, newest first.
-- When `/stopover-handoff` asks Claude to update the card, it waits for `STOPOVER-HANDOFF-READY` and checks for a unique matching heading on disk before clearing. Your first message in the new session gets the saved section as hidden context.
-- With a cold prompt cache, Stopover can reuse the section this session updated during the last answer. It checks that the section is unique and unchanged before clearing.
-- The row above the prompt shows context size at the limit you choose. Stopover displays one short line in English or Turkish and sends Claude the detailed instructions as hidden context.
-- Stopover makes no network requests and no extra model calls to keep the cache warm. Snapshots and logs stay under `~/.claude/stopover/`.
+Stopover keeps your saved `mode`. Choose `manual` to leave timing to Claude Code or yourself. If you previously used `auto`, that schedule still runs. The automatic alert limit (`compactAt: 0`) only calculates a threshold.
+
+To restore the previous card workflow, set `handoffCards` to `true` in `/config`. Keep your existing `handoffFile`. Set `mode` to `auto` as well if you want Stopover to request a card and compact on its own schedule.
+
+In a 45-day review, cards added 2 of 104 tracked details beyond the summaries across 14 compactions. The median card cost was 2,207 output tokens and about 26 seconds. In a separate 48-fact test, the card retained none. Searching the snapshot and transcript after compaction recovered all 48 using about 21K input tokens. These results cover those sessions only.
+
+## What the snapshot keeps
+
+The snapshot includes recent user messages verbatim, apart from masking and marked cuts. It lists absolute paths from file edits and recent Bash commands. It also records open tasks and the last assistant reply. Stopover reads up to the last 4 MiB of the transcript and limits each Markdown snapshot to 64,000 characters.
+
+With cards enabled, each session has its own section in the project note. `/stopover-handoff` verifies the updated section on disk before clearing. Your first message in the new session carries that section as hidden context. A cold-cache handoff can reuse a verified update from the last answer.
+
+![Terminal demo with handoffCards enabled. Stopover verifies the note before compacting.](assets/demo.gif)
+
+Stopover makes no network requests of its own. Snapshots and logs stay under `~/.claude/stopover/`.
 
 ## Requirements
 
@@ -39,24 +49,28 @@ claude plugin install stopover@stopover
 
 ## Using the status row
 
-At the limit, choose **Compact & continue** or **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, Stopover announces it and mentions the backup if it saved one. Check **History** or `/stopover` for before and after sizes.
+At the limit, choose **Compact & continue**. With cards enabled, you can also choose **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, Stopover announces it and mentions the backup if it saved one. Check **History** or `/stopover` for before and after sizes.
 
-Open **Settings** to save just the note or change the alert limit and mode for all sessions. Auto is the default alert limit. The fixed presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. After the first measured reply following compaction, history shows the full input context. Older entries still show the summary count. Choose **Settings** again to close the panel.
+Open **Settings** to change the alert limit and mode for all sessions. With cards enabled, this panel also offers **Just save a note**. Auto is the default alert limit. The fixed presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. After the first measured reply following compaction, history shows the full input context. Older entries still show the summary count. Choose **Settings** again to close the panel.
 
 The automatic limit uses the session's base context and how fast it grows per model call, adjusted for the model's cache prices and cache lifetime. On Haiku 5.5 it aims for 85K or 95K when possible because a prompt over 100K costs five times as much for the whole request. If the measured base leaves too little room, especially in a 200K window, Stopover tells you once and leaves compaction to Claude Code.
 
-**Manual** is the default. Use a button or command to save a note or compact the conversation.
+**Manual** is the default. You can still compact at any time with the button or a command.
 
-**Auto** asks Claude Code to compact with the best session note it can verify. It never runs `/clear`. Stopover waits for another answer if Claude Code reports a cold or expired prompt cache. When you start or resume a session, Auto requires a warm cache until Claude answers. After that, Auto can run if the cache status is unknown. After compaction, Auto waits for a new context measurement.
+**Auto** asks Claude Code to compact on the schedule below. It requests a note only when you enable cards. It never runs `/clear`. Stopover waits for another answer if Claude Code reports a cold or expired prompt cache. When you start or resume a session, Auto requires a warm cache until Claude answers. After that, Auto can run if the cache status is unknown. After compaction, Auto waits for a new context measurement.
 
-- At or above the alert limit, Stopover waits three seconds after Claude finishes an answer. If the answer already updated your section, Stopover uses it without another model turn.
+- At or above the alert limit, Stopover waits three seconds after Claude finishes an answer. If cards are enabled and the answer already updated your section, Stopover uses it without another model turn.
 - Below the limit, Stopover waits 45 minutes from the last model response. Context must reach both 200K and the midpoint between the base and the limit. If your computer sleeps, Claude Code may compact first.
 
 Stopover checks the timers when you open or load a session and when you switch to Auto. Typing or starting a turn cancels the wait. Claude must be idle with an empty prompt box and no active tool calls. Background shells only block **Start fresh**.
 
 After a failed automatic attempt, Stopover waits a minute before trying again. A second failure extends the wait to five minutes. After three failures it suggests **Compact & continue**. A rejected prompt gets one retry. If Claude Code explicitly skips compaction, Stopover shows the reason and stops retrying. Cancelling a card turn costs no attempt and pauses new automatic card turns for ten minutes.
 
-At 95% of the context window Stopover skips the note request. It uses your last section if it can verify it on disk. Without a usable note, it sends the summarizer a backup and the transcript path. If both backup methods fail, Claude can still compact using the conversation and transcript path.
+With cards enabled, Stopover skips the note request at 95% of the context window. It uses your last section if it can verify it on disk.
+
+If Stopover can’t save a transcript snapshot or the last 32 messages, it tries to save a pointer to the original JSONL file. The pointer records the file path and the byte count at the time of capture. Read the first N bytes to recover the conversation up to that point.
+
+Auto skips compaction if Stopover can’t save a backup and has no verified card update from the last answer. It leaves the conversation open without requesting a card. Stopover warns you once per threshold crossing. Auto tries again at the next crossing or when context grows by 10K tokens from the point it stopped. Claude Code can still compact at its own limit. You can request compaction manually even if all backups fail.
 
 To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
@@ -64,10 +78,10 @@ To keep **Settings** visible below the limit, set `meter` to `always` in `/confi
 
 | Command | What it does |
 | --- | --- |
-| `/stopover` | Shows the context size and limit, current mode, note path and up to five recent log entries. |
-| `/stopover-note` | Writes and verifies the note without compacting or clearing the conversation. |
-| `/stopover-compact [focus]` | Compacts with your latest verified section or a backup. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
-| `/stopover-handoff` | Clears only after verifying an updated note. If verification or clearing fails, type `/clear` within ten minutes to carry over the paths and any available section. |
+| `/stopover` | Shows the context size and limit, current mode and up to five recent log entries. Shows the note path when cards are on. |
+| `/stopover-note` | Requires `handoffCards`. Writes and verifies the note without compacting or clearing the conversation. |
+| `/stopover-compact [focus]` | Saves a snapshot and compacts. With cards enabled, it also requests a note. The optional focus tells Claude what to keep, for example `/stopover-compact keep the migration plan`. |
+| `/stopover-handoff` | Requires `handoffCards`. Clears only after verifying an updated note. If verification or clearing fails, type `/clear` within ten minutes to carry over the paths and any available section. |
 
 ## Settings
 
@@ -80,6 +94,7 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
       "options": {
         "compactAt": 0,
         "mode": "manual",
+        "handoffCards": false,
         "handoffFile": "~/Documents/Notes/Claude sessions.md",
         "language": "auto"
       }
@@ -91,21 +106,22 @@ You can also change Stopover's settings in `/config` or under `/plugin`. To edit
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `meter` | `threshold` | `always` keeps a dim context row with a Settings button below the threshold and after dismissal. |
-| `mode` | `manual` | Choose `auto` to save a note and compact at the limit or after 45 minutes idle from 200K tokens. |
+| `mode` | `manual` | Choose `auto` to compact at the limit or after 45 minutes idle from 200K tokens. |
+| `handoffCards` | `false` | Set to `true` to ask Claude to update the note before Stopover compacts and enable note and handoff commands. |
 | `compactAt` | `0` | Auto calculates the alert limit from the session’s base context, growth per model call and model price. Enter a positive token count for a fixed limit. Both use the engine limit when available. `/stopover` shows the value in use. |
 | `handoffFile` | blank | Path to the note. Absolute, or starting with `~`. If a path is relative or contains a line break, Stopover warns you and uses the default. A blank setting gives you one note per project under `~/.claude/stopover/notes/`. |
 | `language` | `auto` | `en` or `tr`. `auto` follows the `language` setting in `~/.claude/settings.json` and uses English for anything other than Turkish. |
 
 ## Using it with Obsidian
 
-Point `handoffFile` at a note in your vault:
+Enable `handoffCards` and point `handoffFile` at a note in your vault.
 
 ```json
 "handoffFile": "~/Library/Mobile Documents/iCloud~md~obsidian/Documents/MyVault/Claude/Sessions.md"
 ```
 
 - Claude adds new sections above the first `##` heading and updates existing sections in place. Stopover protects YAML front matter and ignores headings inside code fences.
-- When a note contains another section, Stopover rejects a full-file Write and asks Claude to edit its own section. During a card turn it also checks Edit and MultiEdit for changes to neighboring sections. A shell command can still change other sections. In that case Stopover saves the previous note under `snapshots/` and attaches a warning to your next message. It leaves the shared file as written.
+- If the note is missing, Stopover creates it with an empty heading for this session. Claude fills it in with Edit. If the job ends before anyone changes the file, Stopover removes the placeholder. Stopover blocks Write on the note even when it contains only your section. During a card turn it also checks Edit and MultiEdit for changes to neighboring sections. A shell command can still change other sections. In that case Stopover saves the previous note under `snapshots/` and attaches a warning to your next message. It leaves the shared file as written.
 - If iCloud has evicted the file, open the note once to download it. Stopover leaves the placeholder alone and can still compact using a backup.
 - Claude follows the session card format in your project's `CLAUDE.md` or `AGENTS.md`. Only `/stopover-handoff` asks Claude to run the project's closing routine.
 
@@ -116,9 +132,12 @@ Point `handoffFile` at a note in your vault:
 | your `handoffFile` | The session note. |
 | `~/.claude/stopover/notes/` | Default notes, one per project. |
 | `~/.claude/stopover/snapshots/<session>/` | Conversation backups mask common secret formats. A `note-before-*.md` file contains the original shared note in full. Keep these files private. |
+| `~/.claude/stopover/leases/<session>.json` | Stopover renews the local session lease every five minutes while a job runs. After a crash it expires within 12 minutes. |
 | `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
 
-After compaction, Stopover attaches the note path and any available snapshot and transcript paths to your next message as hidden context. Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
+Stopover masks common credentials and omits Bash commands that reference environment files. Masking can miss unfamiliar formats. Treat snapshots and the original transcript as private.
+
+Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
 
 The `attempt` field links entries for one operation. Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
 
@@ -137,13 +156,18 @@ The `attempt` field links entries for one operation. Automatic attempts use kind
 | `compacted` (kind `official`) | Claude Code compacted on its own. Stopover did not change it. |
 | `waiting:handoff` | Stopover kept the conversation open. The handoff paths are available for ten minutes. |
 | `failed:note` | Just save a note could not verify a section. The notice explains why. |
+| `snapshot:pointer` | Stopover saved a pointer to the session transcript. It rechecks the source and byte count before compaction. |
+| `skipped:other-process` | Another process holds the session lease or the lease changed during the job. |
+| `skipped:lease-error` | Auto couldn’t acquire the lease, or a job couldn’t check or renew its lease. |
+| `skipped:no-backup` | Auto had no verified update or usable backup. The conversation stayed open. |
 | `skipped:…` | Stopover stood down, for example because you were typing or the session was busy. |
 
 ## Limitations
 
-- If you open the same session twice with `--resume`, both processes can start Auto independently.
-- Auto can still compact without a card if both the transcript backup and the message backup fail.
-- The first Write is not atomic. If it reports overwriting another session’s changes, Stopover tries to save them in a `note-before` backup and warns you.
+- The session lease covers one machine and one Claude Code configuration directory. A manual command can run without a lease only if a storage error prevents acquisition. Auto stops in that case. Once Stopover holds a lease, a storage error during a check or renewal stops even a manual job with `skipped:lease-error`. If compaction or `/clear` is already underway, Stopover still records the result.
+- Version checks coordinate conditional writes and removals within Claude Code. An editor or iCloud can still change the note between a check and a removal.
+- Stopover leaves existing blank files alone. If Edit can’t fill an empty file, add a heading to the note and try again.
+- A transcript pointer depends on the original JSONL file staying intact at the recorded path. If the file disappears or shrinks before compaction, Stopover tries to save a new backup.
 
 ## Troubleshooting
 
@@ -180,6 +204,18 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 2.0.0
+
+- Stopover saves a snapshot before each manual or automatic compaction. The first prompt after success includes a Grep reminder.
+- Cards now require `handoffCards: true`. The default `mode` remains `manual`, and existing Auto settings still work.
+- Snapshots keep longer messages and commands. Edit paths are absolute and cuts are marked.
+
+## 1.5.1
+
+- Local jobs use a session lease to avoid duplicate work when you run `--resume` twice.
+- Auto can save a transcript pointer. It skips compaction if it has neither a verified update nor a backup.
+- Stopover creates the first heading with a version check and requires Edit for the note.
 
 ## 1.5.0
 

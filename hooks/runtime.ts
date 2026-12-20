@@ -11,7 +11,8 @@ export type Job = {
   focus?: string
   auto?: { trigger: AutoTrigger; turnId?: string }
 }
-export type Capture = { path: string; transcript: string; text: string }
+export type LeaseProblem = 'otherProcess' | 'leaseError'
+export type Capture = { pointerBytes?: number; path: string; transcript: string; text: string }
 export type Attempt = {
   id: string
   kind: Job['kind'] | 'official' | 'auto-compact'
@@ -20,7 +21,10 @@ export type Attempt = {
   limit?: number
   started?: Promise<void>
   attempt?: string
-  backup?: 'transcript' | 'messages' | 'none'
+  unleased?: boolean
+  clearing?: boolean
+  lease?: { path: string; version: number; expiresAt: number; timer?: Timer; renewing?: Promise<LeaseProblem | undefined>; problem?: LeaseProblem }
+  backup?: 'transcript' | 'messages' | 'pointer' | 'none'
   card?: 'verified' | 'previous' | 'snapshot'
   turnStarted?: boolean
   capture?: Capture
@@ -34,7 +38,7 @@ export type Card = Job & {
   reusedKey?: string
   others: Set<string>
   warning?: string
-  overwrites?: string
+  placeholderVersion?: number
   beforePath?: string
   text: string
   instruction: string
@@ -58,14 +62,19 @@ export type CompactRequest = {
   retry?: { at: number; index: number; timer?: Timer }
 }
 export type Stopover = {
+  owner: string
+  conflictId?: string
+  leaseErrorId?: string
   config: Settings
   language: Language
   engine?: { id: string; expiresAt: number; limits: Promise<EngineLimits | undefined> }
   generation: number
+  sessionGeneration: number
   ready?: Promise<void>
   reminderReady?: Promise<void>
   recent?: { expiresAt: number; rows: Promise<string> }
   nextSweep?: number
+  engineCompactions: number
   tools: number
   autoTimer?: Timer
   idleTimer?: Timer
@@ -75,6 +84,7 @@ export type Stopover = {
   interrupted?: string
   pendingCompact?: CompactRequest
   queued?: CompactRequest & { mark: string; timer: Timer }
+  notePath?: string
   note?: { path: string; version: number; size: number; mtimeMs: number; text: string }
   resumedId?: string
   answeredId?: string
@@ -86,5 +96,7 @@ export type Stopover = {
 }
 
 export function createStopover(config: Settings): Stopover {
-  return { config, language: config.language === 'tr' ? 'tr' : 'en', generation: 0, tools: 0 }
+  const pid = (globalThis as { process?: { pid?: number } }).process?.pid
+  const owner = (pid ? pid + '-' : '') + Math.random().toString(36).slice(2)
+  return { owner, config, language: config.language === 'tr' ? 'tr' : 'en', generation: 0, sessionGeneration: 0, engineCompactions: 0, tools: 0 }
 }

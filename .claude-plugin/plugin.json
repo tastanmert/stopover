@@ -1,7 +1,7 @@
 {
   "name": "stopover",
-  "version": "1.5.0",
-  "description": "Compacts Claude Code conversations with a session note or backup and verifies the note before clearing.",
+  "version": "2.0.0",
+  "description": "Stopover saves a searchable Markdown snapshot before Claude Code compacts a conversation.",
   "author": {
     "name": "tastanmert",
     "url": "https://github.com/tastanmert"
@@ -33,12 +33,18 @@
     "mode": {
       "type": "string",
       "title": "Mode",
-      "description": "Manual: notes and compaction only from the buttons. Auto: at the alert limit, or before Claude Code's idle compaction, Stopover saves a note and then compacts once Claude is idle.",
+      "description": "Manual leaves compaction to Claude Code or you. Auto also compacts at the alert limit or after a long idle period.",
       "options": [
         "manual",
         "auto"
       ],
       "default": "manual"
+    },
+    "handoffCards": {
+      "type": "boolean",
+      "title": "Session cards",
+      "description": "Ask Claude to update the shared note before Stopover compacts. Enables note and handoff commands.",
+      "default": false
     },
     "handoffFile": {
       "type": "string",

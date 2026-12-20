@@ -2,7 +2,7 @@ export type StopoverSession = {
   cardKeys: string[]
   lastVerifiedKey?: string
   afterCompact: boolean
-  auto: { attempts: number; nextAt: number | null; last: string | null } | null
+  auto: { noBackupNotified?: boolean; retryAtTokens?: number; attempts: number; nextAt: number | null; last: string | null } | null
   cardInterruptedAt?: number
   lastCompactAfter: number
   firstContext?: number

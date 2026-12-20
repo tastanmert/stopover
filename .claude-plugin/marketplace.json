@@ -4,17 +4,17 @@
     "name": "tastanmert",
     "url": "https://github.com/tastanmert"
   },
-  "description": "Stopover saves and checks a session note before Claude Code compacts or clears a conversation.",
+  "description": "Stopover saves a searchable Markdown snapshot before Claude Code compacts a conversation.",
   "plugins": [
     {
       "name": "stopover",
       "source": "./",
-      "version": "1.5.0"
+      "version": "2.0.0"
     },
     {
       "name": "stopover-relay",
       "source": "./relay",
-      "version": "1.5.0"
+      "version": "2.0.0"
     }
   ]
 }
