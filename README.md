@@ -1,4 +1,4 @@
-# Stopover 2.0.1
+# Stopover 2.0.2
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -22,15 +22,16 @@ With cards enabled, each session has its own section in the project note. `/stop
 
 ![Terminal demo with handoffCards enabled. Stopover verifies the note before compacting.](assets/demo.gif)
 
-When you run `/compact` or Claude Code compacts on its own, Stopover waits up to five seconds for a backup. If setup fails or the timer is refused, Claude Code proceeds immediately. After a successful compaction, Stopover gives a pending backup up to five more seconds. A later file may appear on disk without a link in the reminder.
+When you run `/compact` or Claude Code compacts on its own, Stopover waits up to five seconds for a backup. Claude Code proceeds immediately if setup fails or it refuses the timer. If the timer expires or Claude Code refuses it, Stopover tries to save the messages supplied with the event. After compaction succeeds, Stopover can wait up to five more seconds for the first verified backup. A later file may appear on disk without a link in the reminder.
 
-Stopover queues the reminder before returning the result. Logging and window updates run in the background. If you switch sessions before the reminder is saved, it stays in memory for your next message in the original session while Stopover is running.
+Your next message can use the reminder while Stopover saves it. Stopover checks for earlier reminders on disk for up to one second. If Claude Code drops the message or removes the reminder, Stopover tries again on your next message. Logging and window updates run in the background. If you switch sessions before the reminder is saved, it stays in memory for your next message in the original session while Stopover is running.
 
 Stopover makes no network requests of its own. Snapshots and logs stay under `~/.claude/stopover/`.
 
 ## Requirements
 
-- Claude Code with plugin hooks modules. Tested on 2.1.345, in the terminal and in the Claude desktop app, on macOS.
+- Claude Code 2.1.345 or later. Check with `claude --version`. In the desktop app, run `/status` in a Code session.
+- Tested on macOS, in the terminal and in the Claude desktop app. Windows and Linux are untested.
 - Stopover installs a small companion plugin, `stopover-relay`, as a dependency. Keep both enabled. If the relay is disabled, Claude Code does not load Stopover either.
 
 ## Install
@@ -50,6 +51,26 @@ claude plugin install stopover@stopover
 ```
 
 `stopover-relay` is installed with it. Restart Claude Code, then run `/stopover` to check that it is active.
+
+### Let Claude read the snapshots
+
+Snapshots sit outside your project, so Claude Code asks before Claude opens one. You can approve each request. To allow them all, add this rule to `~/.claude/settings.json`:
+
+```json
+{
+  "permissions": {
+    "allow": ["Read(~/.claude/stopover/snapshots/**)"]
+  }
+}
+```
+
+If you already have an `allow` list, add the rule to it. The rule covers every project's snapshots. A `deny` rule for the same path still wins. Full transcripts are in another folder, so Claude Code still asks before Claude opens them.
+
+### Working with your existing setup
+
+Installing adds Stopover to `enabledPlugins` and its marketplace to `extraKnownMarketplaces`. Settings you save later go under `pluginConfigs`. Your hooks, permissions, status line and compaction settings stay as they are. `PreCompact` hooks and other plugins that handle compaction still run.
+
+If you set `CLAUDE_CONFIG_DIR` to an absolute path, Stopover uses that directory. Read `~/.claude` in this document as your own path. Permission rules need `//` before an absolute path, for example `Read(//home/you/.claude-work/stopover/snapshots/**)`.
 
 ## Using the status row
 
@@ -136,12 +157,12 @@ Enable `handoffCards` and point `handoffFile` at a note in your vault.
 | your `handoffFile` | The session note. |
 | `~/.claude/stopover/notes/` | Default notes, one per project. |
 | `~/.claude/stopover/snapshots/<session>/` | Conversation backups mask common secret formats. A `note-before-*.md` file contains the original shared note in full. Keep these files private. |
-| `~/.claude/stopover/leases/<session>.json` | Stopover renews the local session lease every five minutes while a job runs. After a crash it expires within 12 minutes. |
+| `~/.claude/stopover/leases/<session>.json` | Stopover renews the local session lease every five minutes while a job runs. After a crash it expires within 12 minutes. Daily cleanup removes leases that expired more than a day ago. |
 | `~/.claude/stopover/log.jsonl` | The last 2,000 events, including the start and outcome of each attempt. |
 
 Stopover masks common credentials, including API keys from Anthropic, OpenAI, GitHub, Slack, AWS, Google, GitLab, Stripe, Supabase, npm, Hugging Face, SendGrid and Telegram, plus Slack, GovSlack and Discord webhook URLs. It omits Bash commands that reference environment files. Masking can miss unfamiliar formats. Treat snapshots and the original transcript as private.
 
-Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
+Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Background cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
 
 The `attempt` field links entries for one operation. Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
 
@@ -208,6 +229,16 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 2.0.2
+
+- If the transcript stalls, Stopover can back up messages from the compaction event. It logs the result under the original session even if you switch sessions.
+- A slow disk can no longer cause the same reminder to appear on later prompts in the same run.
+- Snapshots mask more credential fields and cookies, including those passed to curl. They also cover versioned Discord webhook URLs.
+- Cleanup runs in the background and removes stale session leases.
+- Stopover follows `CLAUDE_CONFIG_DIR`. Earlier files stay in `~/.claude/stopover/`, so move them if you want to keep them together.
+- Claude Code 2.1.345 is now the declared minimum.
+- The automatic limit uses the 5% cache read rate for Opus 5.6 and Sonnet 5.6.
 
 ## 2.0.1
 

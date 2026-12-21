@@ -62,6 +62,16 @@ async function shellCount($: EngineInterface, id: string) {
 async function home($: EngineInterface, relative: string) {
   const path = await $.env.get('HOME') || await $.env.get('USERPROFILE')
   if (!path?.trim()) throw Error('HOME')
+  return homePath(path, relative)
+}
+
+// Claude Code uses the variable as written, so a relative value would follow the working directory.
+async function claudeDirectory($: EngineInterface) {
+  const custom = (await $.env.get('CLAUDE_CONFIG_DIR'))?.trim()
+  return custom && /^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(custom) ? homePath(custom, '') : home($, '.claude')
+}
+
+function homePath(path: string, relative: string) {
   const separator = path.includes('\\') ? '\\' : '/'
   const root = path.replace(/[\\/]$/, '')
   return relative ? root + separator + relative.replace(/[\\/]/g, separator) : root || separator
@@ -72,8 +82,8 @@ async function shown($: EngineInterface, path: string) {
   return root.length > 1 && (path === root || path.startsWith(root) && /[\\/]/.test(path.charAt(root.length))) ? '~' + path.slice(root.length) : path
 }
 
-function storage($: EngineInterface, file: string) {
-  return home($, '.claude/stopover/' + file)
+async function storage($: EngineInterface, file: string) {
+  return homePath(await claudeDirectory($), 'stopover/' + file)
 }
 
 const leaseDuration = 12 * MINUTE
@@ -211,7 +221,7 @@ async function sessionDirectory($: EngineInterface) {
   catch { return '' }
 }
 
-async function snapshot($: EngineInterface, attempt: Attempt, transcript: string): Promise<Capture> {
+async function snapshot($: EngineInterface, attempt: Attempt, transcript: string, messages?: EventMessages): Promise<Capture> {
   const { id } = attempt
   const suffix = attempt.kind === 'official' ? '' : '-manual'
   if (!transcript || !/^[\w-]+$/.test(id) || await $.session.id() !== id) throw Error('Transcript')
@@ -221,14 +231,37 @@ async function snapshot($: EngineInterface, attempt: Attempt, transcript: string
   const tail = await $.fs.read(transcript, { offset: size - length, length })
   // The engine can replace the transcript as soon as we forward the event.
   if (attempt.forwarded) throw Error('Late transcript read')
-  const text = snapshotMarkdown(tail, await sessionDirectory($), size > length, await home($, '').catch(() => ''))
+  const { cwd, root, directory } = messages ? await messages.ready
+    : { cwd: await sessionDirectory($), root: await home($, '').catch(() => ''), directory: '' }
+  const text = snapshotMarkdown(tail, cwd, size > length, root)
   const stamp = new Date(await $.clock.now()).toISOString().slice(0, 23).replace(/[-:]/g, '').replace('T', '-')
-  const path = await storage($, 'snapshots/' + id + '/' + stamp + suffix + '.md')
+  const file = 'snapshots/' + id + '/' + stamp + suffix + '.md'
+  const path = directory ? homePath(directory, 'stopover/' + file) : await storage($, file)
   return { path, transcript, text }
 }
 
 const day = 24 * 60 * MINUTE
 const snapshotName = /^(?:\d{8}-\d{6}\.\d{3}(?:-manual)?|[a-z0-9]+-[a-z0-9]+-(?:fallback|pointer)|note-before-\d+)\.md$/
+
+async function pruneLeases($: EngineInterface, app: Stopover, now: number) {
+  const root = await storage($, 'leases')
+  if (!await $.fs.exists(root) || (await $.fs.stat(root)).isLink) return
+  const separator = root.includes('\\') ? '\\' : '/'
+  for (const entry of await $.fs.list(root)) {
+    if (entry.kind !== 'file' || entry.isLink || !/^[\w-]+\.json$/.test(entry.name)) continue
+    const path = root + separator + entry.name
+    try {
+      const stat = await $.fs.stat(path)
+      if (stat.kind !== 'file' || stat.isLink || !stat.version) continue
+      const expiresAt = parseLease(await $.fs.read(path))?.expiresAt
+      const expired = Number.isFinite(expiresAt) ? expiresAt : stat.mtimeMs
+      if (expired < now - day && activeAttempt(app)?.lease?.path !== path && app.handoff?.attempt.lease?.path !== path) {
+        const result = await $.fs.remove(path, { ifVersion: stat.version })
+        if (!result.isDeleted) debug($, 'lease cleanup', 'version changed')
+      }
+    } catch (error) { debug($, 'lease cleanup', error) }
+  }
+}
 
 async function pruneSnapshots($: EngineInterface, app: Stopover, saved: string) {
   const now = await $.clock.now()
@@ -244,6 +277,8 @@ async function pruneSnapshots($: EngineInterface, app: Stopover, saved: string) 
       if (folder !== current) folders.push(folder)
     }
     app.nextSweep = now + day
+    try { await pruneLeases($, app, now) }
+    catch (error) { debug($, 'lease cleanup', error) }
   }
   let protectedPaths: Set<string> | undefined
   async function references() {
@@ -280,11 +315,14 @@ async function pruneSnapshots($: EngineInterface, app: Stopover, saved: string) 
         if (file.mtimeMs >= now - 14 * day && (file.name.startsWith('note-before-') || ++count <= 5)) continue
         const path = folder + separator + file.name
         protectedPaths ??= await references()
-        if (path === saved || app.handoff?.reminder.includes(path) || [...app.pendingReminders].some(r => r.text.includes(path)) ||
-            protectedPaths.has(path) || protectedPaths.has(separator + 'snapshots' + separator + session + separator + file.name)) continue
         const stat = await $.fs.stat(path)
+        const ref = separator + 'snapshots' + separator + session + separator + file.name
+        if (app.sweeping?.has(path) || app.sweeping?.has(ref) || app.handoff?.reminder.includes(path) ||
+            [...app.pendingReminders, ...app.deliveringReminders].some(r => r.text.includes(ref)) ||
+            protectedPaths.has(path) || protectedPaths.has(ref)) continue
         if (stat.kind === 'file' && !stat.isLink && stat.version !== undefined && stat.mtimeMs === file.mtimeMs) {
-          await $.fs.remove(path, { ifVersion: stat.version })
+          const result = await $.fs.remove(path, { ifVersion: stat.version })
+          if (!result.isDeleted) debug($, 'snapshot cleanup', 'version changed')
         }
       }
     } catch (error) { debug($, 'snapshot cleanup', error) }
@@ -299,8 +337,14 @@ async function saveSnapshot($: EngineInterface, app: Stopover, { path, text }: C
 
 async function verifySnapshot($: EngineInterface, app: Stopover, path: string, text: string) {
   if (await $.fs.read(path) !== text) throw Error('Snapshot verification')
-  try { await pruneSnapshots($, app, path) }
-  catch (error) { debug($, 'snapshot cleanup', error) }
+  if (app.sweeping) {
+    app.sweeping.add(path)
+    return
+  }
+  app.sweeping = new Set([path])
+  void pruneSnapshots($, app, path)
+    .catch(error => compactDebug($, 'snapshot cleanup', error))
+    .finally(() => { app.sweeping = undefined })
 }
 
 function compactDebug($: EngineInterface, operation: string, error: unknown) {
@@ -308,49 +352,91 @@ function compactDebug($: EngineInterface, operation: string, error: unknown) {
   catch { /* A refused debug log must not interrupt the engine. */ }
 }
 
-async function backup($: EngineInterface, app: Stopover, attempt: Attempt, fallback = false, messages?: readonly SessionMessage[]): Promise<Capture> {
+type Backup = Capture & { backup: NonNullable<Attempt['backup']> }
+type EventMessages = {
+  ready: Promise<{ cwd: string; root: string; directory: string }>
+  transcript: string
+  save: () => Promise<Backup>
+}
+
+async function saveMessages($: EngineInterface, app: Stopover, recent: readonly SessionMessage[],
+    transcript: string, path: string, cwd: string, root: string): Promise<Backup> {
+  const rows: readonly SessionMessage[] = recent.slice(-32)
+  const failed = new Set(rows.flatMap(row => (row.toolResults ?? []).filter(t => t.isError).map(t => t.tool_use_id)))
+  const lines: string[] = []
+  for (const row of rows) {
+    const tools = (row.toolUses ?? []).filter(tool => !tool.isError && !failed.has(tool.tool_use_id))
+    const content = [{ type: 'text', text: row.text }, ...tools.map(t =>
+      ({ type: 'tool_use', id: t.tool_use_id, name: t.tool, input: t.input }))]
+    lines.push(JSON.stringify({ type: row.role, message: { content } }))
+    for (const tool of tools) {
+      if (tool.text === undefined && tool.result === undefined) continue
+      lines.push(JSON.stringify({ type: 'user', message: { content: [
+        { type: 'tool_result', tool_use_id: tool.tool_use_id, content: tool.tool === 'TaskCreate' ? tool.text : '' },
+      ] } }))
+    }
+  }
+  const text = snapshotMarkdown(lines.join('\n'), cwd, true, root)
+  const capture = { transcript, path, text }
+  await saveSnapshot($, app, capture)
+  return { ...capture, backup: 'messages' }
+}
+
+// Cache optional path information before forwarding. Never fetch live session data on timeout.
+function eventMessages($: EngineInterface, app: Stopover, attempt: Attempt, messages: readonly SessionMessage[]): EventMessages {
+  let root = ''
+  let directory = ''
+  let cwd = ''
+  let saving: Promise<Backup> | undefined
+  const homeReady = home($, '').then(value => { root = value }).catch(error => compactDebug($, 'snapshot home', error))
+  const directoryReady = claudeDirectory($).then(value => { directory = value }).catch(error => compactDebug($, 'snapshot directory', error))
+  const ready = Promise.all([
+    homeReady,
+    directoryReady,
+    sessionDirectory($).then(value => { cwd = value }),
+  ]).then(() => ({ cwd, root, directory }))
+  return {
+    ready, transcript: '',
+    save() {
+      // The directory can still arrive after forwarding. A stalled cwd must not block this backup.
+      return saving ??= directoryReady.then(() => {
+        if (!directory || !attempt.attempt || !/^[\w-]+$/.test(attempt.id)) throw Error('Snapshot path unavailable')
+        const path = homePath(directory, 'stopover/snapshots/' + attempt.id + '/' + attempt.attempt + '-fallback.md')
+        return saveMessages($, app, messages, this.transcript, path, cwd, root)
+      })
+    },
+  }
+}
+
+async function backup($: EngineInterface, app: Stopover, attempt: Attempt, fallback = false, messages?: EventMessages): Promise<Backup> {
   const { id } = attempt
-  const record = (result: string) => {
-    const writing = audit($, app, attempt, result)
-    if (attempt.kind !== 'official') return writing
-    attempt.backupLog = writing.catch(error => compactDebug($, 'snapshot log', error))
+  const record = async (capture: Backup) => {
+    if (attempt.kind !== 'official') {
+      attempt.backup = capture.backup
+      if (capture.backup !== 'transcript') await audit($, app, attempt, 'snapshot:' + (capture.backup === 'messages' ? 'fallback' : capture.backup))
+    }
+    return capture
   }
   const transcript = await transcriptPath($)
-  if (!fallback) {
+  if (messages && !attempt.forwarded) messages.transcript = transcript
+  if (!fallback && !attempt.forwarded) {
     try {
-      const capture = await snapshot($, attempt, transcript)
+      const capture = await snapshot($, attempt, transcript, messages)
       await saveSnapshot($, app, capture)
-      attempt.backup = 'transcript'
-      return capture
+      return record({ ...capture, backup: 'transcript' })
     } catch (error) { debug($, 'snapshot', error) }
   }
   try {
-    if (!/^[\w-]+$/.test(id) || await $.session.id() !== id) throw Error('Session changed')
-    const recent = messages?.length ? messages : !attempt.forwarded && await $.session.messages({ last: 32 })
-    if (attempt.forwarded && !messages?.length) throw Error('Late session read')
-    if (!Array.isArray(recent)) throw Error('Messages unavailable')
-    const rows: readonly SessionMessage[] = recent.slice(-32)
-    const failed = new Set(rows.flatMap(row => (row.toolResults ?? []).filter(t => t.isError).map(t => t.tool_use_id)))
-    const lines: string[] = []
-    for (const row of rows) {
-      const tools = (row.toolUses ?? []).filter(tool => !tool.isError && !failed.has(tool.tool_use_id))
-      const content = [{ type: 'text', text: row.text }, ...tools.map(t =>
-        ({ type: 'tool_use', id: t.tool_use_id, name: t.tool, input: t.input }))]
-      lines.push(JSON.stringify({ type: row.role, message: { content } }))
-      for (const tool of tools) {
-        if (tool.text === undefined && tool.result === undefined) continue
-        lines.push(JSON.stringify({ type: 'user', message: { content: [
-          { type: 'tool_result', tool_use_id: tool.tool_use_id, content: tool.tool === 'TaskCreate' ? tool.text : '' },
-        ] } }))
-      }
+    if (attempt.forwarded || !/^[\w-]+$/.test(id) || await $.session.id() !== id) throw Error('Session changed')
+    if (messages) {
+      await messages.ready
+      if (attempt.forwarded) throw Error('Late session read')
+      return record(await messages.save())
     }
-    const text = snapshotMarkdown(lines.join('\n'), await sessionDirectory($), true, await home($, '').catch(() => ''))
+    const recent = !attempt.forwarded && await $.session.messages({ last: 32 })
+    if (attempt.forwarded || !Array.isArray(recent)) throw Error('Messages unavailable')
     const path = await storage($, 'snapshots/' + id + '/' + attempt.attempt + '-fallback.md')
-    const capture = { transcript, path, text }
-    await saveSnapshot($, app, capture)
-    attempt.backup = 'messages'
-    await record('snapshot:fallback')
-    return capture
+    return record(await saveMessages($, app, recent, transcript, path, await sessionDirectory($), await home($, '').catch(() => '')))
   } catch (error) { debug($, 'snapshot fallback', error) }
   try {
     if (attempt.forwarded || !transcript || !/^[\w-]+$/.test(id) || await $.session.id() !== id) throw Error('Transcript')
@@ -363,26 +449,22 @@ async function backup($: EngineInterface, app: Stopover, attempt: Attempt, fallb
     const path = await storage($, 'snapshots/' + id + '/' + attempt.attempt + '-pointer.md')
     const capture = { transcript, path, text, pointerBytes: size }
     await saveSnapshot($, app, capture)
-    attempt.backup = 'pointer'
-    await record('snapshot:pointer')
-    return capture
+    return record({ ...capture, backup: 'pointer' })
   } catch (error) {
     debug($, 'snapshot pointer', error)
-    attempt.backup = 'none'
-    await record('snapshot:none')
-    return { transcript, path: '', text: '' }
+    return record({ transcript, path: '', text: '', backup: 'none' })
   }
 }
 
 // clock.after never calls back on refusal. A rejected sleep ends the wait immediately.
-async function within($: EngineInterface, work: Promise<Capture>): Promise<Capture | undefined | null> {
+async function within<T>($: EngineInterface, work: Promise<T>, ms = BACKUP_WAIT): Promise<T | undefined | null> {
   let timer: AbortController | undefined
   try {
     timer = new AbortController()
-    const timeout = $.clock.sleep(BACKUP_WAIT, { signal: timer.signal }).then(() => undefined)
+    const timeout = $.clock.sleep(ms, { signal: timer.signal }).then(() => undefined)
     return await Promise.race([work, timeout])
   } catch (error) {
-    compactDebug($, 'backup timer', error)
+    compactDebug($, ms === BACKUP_WAIT ? 'backup timer' : 'reminder read', error)
     return null
   } finally { timer?.abort() }
 }
@@ -1255,23 +1337,69 @@ async function saveReminder(app: Stopover, save: () => Promise<void>) {
   finally { if (app.reminderReady === ready) app.reminderReady = undefined }
 }
 
-async function takeReminder($: EngineInterface, app: Stopover, id: string): Promise<string | null> {
-  let note: string | null = null
-  await saveReminder(app, async () => {
-    const pending = [...app.pendingReminders].filter(entry => entry.id === id)
-    if ((await getState($, id)).reminder) {
-      await change($, id, s => {
-        // A version conflict retries the callback. Only use the final value.
-        note = s.reminder
-        return { ...s, reminder: null }
-      })
-    }
-    for (const entry of pending) {
-      note = [note, entry.text].filter(Boolean).join('\n')
-      app.pendingReminders.delete(entry)
-    }
+function withoutReminder(stored: string | null, text: string) {
+  if (!stored || stored === text) return null
+  if (stored.startsWith(text + '\n')) return stored.slice(text.length + 1)
+  if (stored.endsWith('\n' + text)) return stored.slice(0, -text.length - 1)
+  return stored.replace('\n' + text + '\n', '\n')
+}
+
+// A prompt can claim the entry while the transcript write is still in flight.
+async function persistReminder($: EngineInterface, app: Stopover, entry: { id: string; text: string },
+    prepare: (s: StopoverSession) => StopoverSession | undefined, prepend = false) {
+  let written = false
+  const saving = change($, entry.id, s => {
+    const state = prepare(s)
+    written = !!state && app.pendingReminders.has(entry)
+    if (!state || !written) return state ?? s
+    // The transcript can expose this copy before the reference index acknowledges it.
+    app.unclearedReminders.add(entry)
+    const parts = prepend ? [entry.text, state.reminder] : [state.reminder, entry.text]
+    return { ...state, reminder: parts.filter(Boolean).join('\n') }
   })
-  return note
+  try { await saving }
+  catch (error) {
+    // Nothing reached the disk, so a restored copy of this text must stay deliverable.
+    app.unclearedReminders.delete(entry)
+    throw error
+  }
+  if (written && !app.pendingReminders.delete(entry)) {
+    await change($, entry.id, s => ({ ...s, reminder: withoutReminder(s.reminder, entry.text) }))
+  }
+  app.unclearedReminders.delete(entry)
+}
+
+async function takeReminder($: EngineInterface, app: Stopover, id: string, delivery: { text: string }): Promise<string | null> {
+  if (app.readingReminders.has(id)) return null
+  app.readingReminders.add(id)
+  const pending = [...app.pendingReminders].filter(entry => entry.id === id)
+  delivery.text = pending.map(entry => entry.text).join('\n')
+  for (const entry of pending) app.pendingReminders.delete(entry)
+  const ignored = new Set([...app.unclearedReminders, ...pending].filter(entry => entry.id === id))
+  let expired = false
+  try {
+    await within($, (async () => {
+      // A pending entry is already ours. Read any earlier reminders without waiting for its writer.
+      if (!pending.length && app.reminderReady) await app.reminderReady
+      const stored = (await getState($, id)).reminder
+      if (expired || !stored) return
+      // An unacknowledged write can already be visible. Its writer clears that copy.
+      const earlier = [...ignored].reduce<string | null>((text, entry) => withoutReminder(text, entry.text), stored)
+      if (!earlier) return
+      delivery.text = [earlier, delivery.text].filter(Boolean).join('\n')
+      const entry = { id, text: earlier }
+      app.unclearedReminders.add(entry)
+      const clearing = saveReminder(app, async () => {
+        await change($, id, s => ({ ...s, reminder: withoutReminder(s.reminder, earlier) }))
+        app.unclearedReminders.delete(entry)
+      }).catch(error => compactDebug($, 'clear reminder', error))
+      if (!pending.length) await clearing
+    })(), 1000)
+    return delivery.text || null
+  } finally {
+    expired = true
+    app.readingReminders.delete(id)
+  }
 }
 
 async function finish($: EngineInterface, app: Stopover, req: CompactRequest, result: SessionCompactResult, outcome = 'compacted:summarizer', measured?: SessionUsage) {
@@ -1284,14 +1412,14 @@ async function finish($: EngineInterface, app: Stopover, req: CompactRequest, re
     return
   }
   req.running = true
+  const entry = { id: card.id, text: compactReminder(req.capture, card.path, app.language) }
+  app.pendingReminders.add(entry)
   await saveReminder(app, async () => {
     if (!await current($, app, card.id, card.generation) || app.pendingCompact !== req) return
     const attempt = card.attempt.attempt ??= await attemptId($)
     app.dismissed = undefined
     app.contextStep = app.measuredTurn = undefined
-    const reminder = compactReminder(req.capture, card.path, app.language)
-    await change($, card.id, s => ({ ...compacted(s, attempt, result.tokensAfter === undefined ? card.attempt.limit : undefined),
-      reminder: [s.reminder, reminder].filter(Boolean).join('\n') }))
+    await persistReminder($, app, entry, s => compacted(s, attempt, result.tokensAfter === undefined ? card.attempt.limit : undefined))
   })
   if (app.pendingCompact !== req) return
   app.pendingCompact = undefined
@@ -1445,25 +1573,24 @@ async function alreadyCompacted($: EngineInterface, app: Stopover, result = 'sav
 async function official($: EngineInterface, app: Stopover, sessionGeneration: number, result: SessionCompacted,
     event: Attempt, capture: Capture, auto: boolean, note: string) {
   const { id } = event
+  void (async () => {
+    if (event.backup === 'messages') await audit($, app, event, 'snapshot:fallback')
+    else if (event.backup === 'pointer') await audit($, app, event, 'snapshot:pointer')
+    else if (event.backup === 'none' && capture.transcript) await audit($, app, event, 'snapshot:none')
+    await audit($, app, event, 'compacted', result)
+  })().catch(error => compactDebug($, 'compact log', error))
   const sameSession = async () => await $.session.id() === id && sessionGeneration === app.sessionGeneration
   // Keep the source session's reminder in memory until its transcript accepts it.
   const entry = { id, text: compactReminder(capture, note, app.language) }
   app.pendingReminders.add(entry)
   const limits = result.tokensAfter === undefined && app.engine?.id === id ? app.engine.limits : undefined
   void saveReminder(app, async () => {
-    if (!app.pendingReminders.has(entry)) return
     const previousLimits = limits ? await limits : undefined
     if (!await sameSession()) return
     app.contextStep = app.measuredTurn = undefined
-    let saved = false
-    await change($, id, s => {
-      saved = sessionGeneration === app.sessionGeneration
-      if (!saved) return s
-      return { ...compacted(s, event.attempt, result.tokensAfter === undefined
-        ? threshold(undefined, app.config, previousLimits, s.lastCompactAfter, s) : undefined),
-        reminder: [s.reminder, entry.text].filter(Boolean).join('\n') }
-    })
-    if (saved) app.pendingReminders.delete(entry)
+    await persistReminder($, app, entry, s => sessionGeneration !== app.sessionGeneration ? undefined :
+      compacted(s, event.attempt, result.tokensAfter === undefined
+        ? threshold(undefined, app.config, previousLimits, s.lastCompactAfter, s) : undefined))
   }).catch(error => compactDebug($, 'compact reminder', error))
   if (!await sameSession()) return
   cancelAutoTimers(app)
@@ -1485,10 +1612,6 @@ async function official($: EngineInterface, app: Stopover, sessionGeneration: nu
   }
   if (sessionGeneration !== app.sessionGeneration) return
   if (!quiet) $.ui.toast(messages[app.language].autoCompacted(!!capture.path && !capture.pointerBytes))
-  void (async () => {
-    await event.backupLog
-    await audit($, app, event, 'compacted', result)
-  })().catch(error => compactDebug($, 'compact log', error))
   const now = await $.clock.now()
   if (await sameSession()) await refreshEngine($, app, id, now)
 }
@@ -1514,7 +1637,7 @@ async function init($: EngineInterface, app: Stopover, drawing: boolean) {
   app.notePath = await handoffFile($, app).catch(() => undefined)
   const engine = await refreshEngine($, app, id)
   if (app.config.language === 'auto') {
-    try { app.language = detectLanguage(JSON.parse(await $.fs.read(await home($, '.claude/settings.json'))).language) }
+    try { app.language = detectLanguage(JSON.parse(await $.fs.read(homePath(await claudeDirectory($), 'settings.json'))).language) }
     catch { app.language = 'en' }
   }
   const state = await getState($, id)
@@ -1595,7 +1718,9 @@ async function reset($: EngineInterface, app: Stopover, keepHandoff = false) {
 }
 
 async function dismiss($: EngineInterface, app: Stopover) {
+  const generation = app.sessionGeneration
   const { u, engine, last, context } = await measure($, app, await $.session.id())
+  if (generation !== app.sessionGeneration) return
   app.dismissed = !!meter(u, app.config, app.language, engine, last, context).row
   await refresh($)
 }
@@ -1942,29 +2067,39 @@ export const register: Register = (on, options) => {
     }
     const human = !e.command && !e.isMeta && ['composer', 'bridge', 'sdk', 'unclassified', 'slack-ping'].includes(e.origin?.kind)
     if (!human) return next(e)
-    if (app.reminderReady) await app.reminderReady.catch(error => debug($, 'reminder', error))
-    await cancel($, app, 'skipped:user-turn')
+    const sessionGeneration = app.sessionGeneration
+    const cancelling = within($, cancel($, app, 'skipped:user-turn'), 1000)
+    const delivery = { text: '' }
+    app.deliveringReminders.add(delivery)
     let note: string | null = null
     let id: string | undefined
     try {
       id = await $.session.id()
-      note = await takeReminder($, app, id)
-      await dismiss($, app)
+      note = await takeReminder($, app, id, delivery)
+      void dismiss($, app).catch(error => compactDebug($, 'dismiss', error))
     } catch (error) { debug($, 'prompt', error) }
-    if (!note || !id) return next(e)
+    await cancelling
+    if (!note || !id) {
+      app.deliveringReminders.delete(delivery)
+      return next(e)
+    }
     let delivered = false
     try {
       const result = await next({ ...e, context: [...(e.context ?? []), note] })
       delivered = result.drop === undefined && !!result.context?.includes(note)
       return result
     } finally {
+      app.deliveringReminders.delete(delivery)
       if (!delivered) {
-        const sessionId = id
-        try {
-          await saveReminder(app, async () => {
-            await change($, sessionId, s => ({ ...s, reminder: [note, s.reminder].filter(Boolean).join('\n') }))
-          })
-        } catch (error) { debug($, 'reminder', error) }
+        const entry = { id, text: note }
+        app.pendingReminders.add(entry)
+        // An active sweep may already have read the index while this prompt held the note.
+        for (const ref of reminderPaths(note)) app.sweeping?.add(ref)
+        void saveReminder(app, async () => {
+          if (await $.session.id() !== entry.id || sessionGeneration !== app.sessionGeneration) return
+          await persistReminder($, app, entry, s => sessionGeneration === app.sessionGeneration ? s : undefined, true)
+        })
+          .catch(error => compactDebug($, 'restore reminder', error))
       }
     }
   })
@@ -2015,7 +2150,7 @@ export const register: Register = (on, options) => {
     if (e.agentId !== undefined) return next(e)
     cancelAutoTimers(app)
     try {
-      if (app.pendingReminders.size && app.reminderReady) await app.reminderReady
+      if (app.pendingReminders.size && app.reminderReady) await within($, app.reminderReady, 1000)
       const generation = app.generation
       const id = await $.session.id()
       const card = app.card
@@ -2075,28 +2210,44 @@ export const register: Register = (on, options) => {
     app.engineCompactions++
     try {
       const note = app.notePath ?? ''
-      const empty = { transcript: '', path: '', text: '' }
+      const empty: Backup = { transcript: '', path: '', text: '', backup: 'none' }
       const event: Attempt = { id: '', kind: 'official' }
-      const saving = (async () => {
+      const supplied = e.messages?.length ? eventMessages($, app, event, e.messages) : undefined
+      let saving = (async () => {
         const id = await $.session.id()
         if (sessionGeneration !== app.sessionGeneration) return empty
         event.id = id
-        event.attempt = await attemptId($)
-        if (event.forwarded) return empty
-        return backup($, app, event, false, e.messages)
+        // Event backups must also work when the host clock is unavailable.
+        event.attempt = 'event-' + Math.random().toString(36).slice(2)
+        if (event.forwarded) return supplied?.save() ?? empty
+        return backup($, app, event, false, supplied)
       })().catch(error => {
         compactDebug($, 'snapshot', error)
-        event.backup = 'none'
         return empty
       })
       let capture = await within($, saving)
       event.forwarded = true
+      if (capture == null && supplied && event.id) {
+        const primary = saving.then(value => {
+          if (!value.path) throw Error('No verified snapshot')
+          return value
+        })
+        const fallback = supplied.save().catch(error => {
+          // The transcript read may never settle, even though its path is known.
+          empty.transcript = supplied.transcript
+          throw error
+        })
+        saving = Promise.any([primary, fallback]).catch(error => {
+          compactDebug($, 'snapshot race', error)
+          return empty
+        })
+      }
       const result = await next(e)
       if (result.skip === undefined) {
         completed = true
         if (capture === undefined) capture = await within($, saving)
         if (event.id) {
-          const outcome: Attempt = { ...event, backup: capture ? event.backup ?? 'none' : 'none' }
+          const outcome: Attempt = { ...event, backup: capture?.backup ?? 'none' }
           void official($, app, sessionGeneration, result, outcome, capture ?? empty, e.trigger === 'auto', note)
             .catch(error => compactDebug($, 'official', error))
         }

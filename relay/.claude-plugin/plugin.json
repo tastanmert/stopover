@@ -1,6 +1,6 @@
 {
   "name": "stopover-relay",
-  "version": "2.0.1",
+  "version": "2.0.2",
   "description": "Attaches hidden instructions to Stopover prompts.",
   "author": {
     "name": "tastanmert",
@@ -8,6 +8,9 @@
   },
   "repository": "https://github.com/tastanmert/stopover",
   "license": "MIT",
+  "engines": {
+    "claude-code": ">=2.1.345"
+  },
   "icon": "./.claude-plugin/icon.png",
   "types": "./types/index.d.ts"
 }

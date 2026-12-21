@@ -661,3 +661,139 @@ test('Mesaj sayısı sınırı kısa metinlerde de görünür', () => {
   expect(text).not.toContain('request 0')
   expect(text).toContain('request 32')
 })
+
+test('Opus ve Sonnet 5.6 önbellek oranı sürüm sınırına uyar', () => {
+  for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-6[1m]', 'Opus 5.6', 'Sonnet 5.6']) {
+    expect(cacheReadRate(model)).toBe(0.05)
+  }
+  for (const model of ['opus-5-61', 'sonnet-5-7']) expect(cacheReadRate(model)).toBe(0.1)
+})
+
+test('Çerez başlığının tamamı maskelenir ve komutun sonu korunur', () => {
+  const input = [
+    "curl -H 'Cookie: a=1; b=2' /ok", 'curl -H "Set-Cookie: a=1; HttpOnly" /ok',
+    'Cookie: a="1"; b=2', 'Set-Cookie: test=1; Path=/', 'cookie sözcüğü',
+  ]
+  expect(parseSnapshot(userRow(input.join('\n'))).humans).toEqual([[
+    "curl -H 'Cookie: [redacted]' /ok", 'curl -H "Set-Cookie: [redacted]" /ok',
+    'Cookie: [redacted]', 'Set-Cookie: [redacted]', 'cookie sözcüğü',
+  ].join('\n')])
+})
+
+test('Ara alanlar, parola seçenekleri ve sürümlü Discord adresi maskelenir', () => {
+  const input = [
+    '{"client_secret_value":"bir iki","access_token_prod":"üç","ok":1}',
+    'client_secret_value: dört beş', 'ön client_secret_value: altı son',
+    '--passwd=altı son', 'cmd --passwd yedi --passwd=sekiz --pwd "dokuz on" son',
+    'https://discord.com/api/v10/webhooks/123/abc-DEF_1/docs',
+  ]
+  expect(parseSnapshot(userRow(input.join('\n'))).humans).toEqual([[
+    '{"client_secret_value":[redacted],"access_token_prod":[redacted],"ok":1}',
+    'client_secret_value: [redacted]', 'ön client_secret_value: [redacted] son',
+    '--passwd=[redacted] son', 'cmd --passwd [redacted] --passwd=[redacted] --pwd [redacted] son',
+    '[redacted]/docs',
+  ].join('\n')])
+})
+
+test('Sayaç ve klavye alanları olduğu gibi kalır', () => {
+  const normal = '{"max_tokens": 4096, "token_count": 12, "key_name": "ArrowUp"}\ntokensBefore: 5\nkeyboard: tr\ntoken_count: 12\nkey_name: ArrowUp'
+  expect(parseSnapshot(userRow(normal)).humans).toEqual([normal])
+})
+
+test('200 KiB tek satırda tekrarlanan alan adları maskelemeyi yavaşlatmaz', () => {
+  const row = userRow('secret_a'.repeat(25600))
+  const start = Date.now()
+  expect(parseSnapshot(row).humans[0]).toContain('[truncated')
+  expect(Date.now() - start).toBeLessThan(1000)
+})
+
+test('2.0.1 tarafından maskelenen değerler iç içe ve bitişik alanlarda da gizlenir', () => {
+  const cases = [
+    "connect({auth:{password:'SIR'}})", "credentials: {accessKey: 'SIR'}", 'const auth = {password: "SIR"}',
+    "Authentication=SqlPassword;Password='SIR'", 'keyId=1,secretKey="SIR"',
+    "sqlcmd \"Authentication=SqlPassword;Password='SIR'\"", 'aws keyId=1,secretKey="SIR"',
+    "call({credentials: {accessKey: 'SIR'}})", 'run auth: password="SIR"', 'f(tokens:{access_token:"SIR"})',
+    'x {"auth":{"password":"SIR"}}', "node -e \"login({authType:1,password:'SIR'})\"",
+    "curl -d 'author=me&password=\"SIR\"'", 'const tokenConfig = {password: "SIR"}',
+    'const authOptions={clientSecret:"SIR"}', 'x auth: {\n password: "SIR" }',
+    'x password:\n "SIR"', 'x token="ilk\nSIR"', 'export NAME="ilk\nSIR"', 'secretValue=\'ilk\nSIR\'',
+    'H="X: 1; Cookie: a=b"\nAPI_TOKEN="SIR"', 'H="X: 1; Cookie: a=b"\n./run --token "SIR"',
+    'export HEADER="Cookie: x=y"\nexport TOKEN="SIR"', '--password: iki SIR', '--db_password=iki SIR',
+    'run --api-key "iki SIR"', 'x keyboard.password: SIR', 'x max_tokens.secret=SIR',
+    'x authorization: Basic SIR', 'https://user:SIR@host', 'Bearer SIR', 'client_secret=iki SIR',
+  ]
+  expect(cases.filter(input => parseSnapshot(userRow(input)).humans[0]?.includes('SIR'))).toEqual([])
+})
+
+test('Satır başındaki tokens ve keys değerleri 2.0.1 gibi gizlenir, sayılar kalır', () => {
+  for (const input of ['tokens: SIR', 'keys: SIR', 'tokens: [SIR, b]', 'KEYS: SIR', 'export keys=SIR']) {
+    expect(parseSnapshot(userRow(input)).humans[0]).not.toContain('SIR')
+  }
+  for (const input of ['tokens: 1200', 'keys = 3', 'bak keys: x']) expect(parseSnapshot(userRow(input)).humans).toEqual([input])
+})
+
+test('Base64 dolgusu sonraki parolanın tırnağını yutmaz', () => {
+  for (const input of ['connect("AccountKey=abc==", password="ab SIR")', 'f("SharedKey=a=", token="x, SIR")']) {
+    expect(parseSnapshot(userRow(input)).humans[0]).not.toContain('SIR')
+  }
+})
+
+test('Çok satırlı curl komutundaki çerez gizlenir', () => {
+  for (const input of ["curl https://a.b \\\n  -b 'sid=SIR' \\\n  -d x=1", "curl https://a.b \\\n--cookie \"sid=SIR\""]) {
+    expect(parseSnapshot(userRow(input)).humans[0]).not.toContain('SIR')
+  }
+})
+
+test('Alt çizgili seçenekler ve yalın auth değeri gizlenir', () => {
+  for (const input of ['run --client_secret SIR', 'run --api_key "SIR"', 'run --apiKey SIR', 'x auth="SIR"', "x {auth: 'SIR'}", 'x _auth=SIR']) {
+    expect(parseSnapshot(userRow(input)).humans[0]).not.toContain('SIR')
+  }
+  for (const input of ['x auth: true', 'bak src/auth.ts:42', 'npm run auth:test', 'const auth = useAuth()'].map(s => 'x ' + s)) {
+    expect(parseSnapshot(userRow(input)).humans[0]).toContain(input)
+  }
+})
+
+test('Bitişik parola alanlarında iki değer de gizlenir', () => {
+  for (const input of ['x key=1,secretKey="SIR"', "x token={password:'SIR'}", 'x token=abc;password="SIR"']) {
+    expect(parseSnapshot(userRow(input)).humans[0]).not.toContain('SIR')
+  }
+})
+
+test('Kaçışlı seçenekler ve bileşik adlar değerin sonunu da gizler', () => {
+  for (const flag of ['token', 'pwd', 'passwd']) {
+    for (const value of ['="A\\" SIR"', " 'A\\' SIR'"]) {
+      expect(parseSnapshot(userRow('run --' + flag + value + ' son')).humans[0]).not.toContain('SIR')
+    }
+  }
+  for (const key of ['keyboard-token', 'token_count.api_key', 'keyboard-token-prod', 'token_count.api_key.prod', 'apiKeyProd']) {
+    expect(parseSnapshot(userRow('x "' + key + '":"SIR"')).humans[0]).not.toContain('SIR')
+  }
+})
+
+test('Çerez alanları, dizileri ve curl seçenekleri maskelenir', () => {
+  for (const input of ['{"Cookie": "sid=SIR"}', "{'Cookie': 'sid=SIR'}", '"Set-Cookie":"a=SIR; Path=/"',
+    '"Set-Cookie": ["a=SIR"]', '"Set-Cookie": ["a=1",\n "b=SIR"]', "curl -b 'sid=SIR'", 'curl --cookie "sid=SIR"']) {
+    expect(parseSnapshot(userRow(input)).humans[0]).not.toContain('SIR')
+  }
+  const normal = 'git switch -b feature\ncurl example.org && git switch -b branch'
+  expect(parseSnapshot(userRow(normal)).humans).toEqual([normal])
+})
+
+test('Sıradan sözcükler, sayaçlar ve auth geçen yollar korunur', () => {
+  const rows = ['author: Mert', '"author": "Ali"', 'keyword: x', '"tokenizer":"x"', 'authority=x', 'keys: 3',
+    'input_tokens: 1200', '"total_tokens": 500', 'tokenCount: 5', 'src/auth.ts:42', 'tests/test_auth.py::test_x',
+    'http://auth.example.com:8080/a', 'npm run auth:test']
+  for (const prefix of ['', 'bak ']) {
+    const text = rows.map(row => prefix + row).join('\n')
+    expect(parseSnapshot(userRow(text)).humans).toEqual([text])
+  }
+})
+
+test('200 KiB tekrarlı tırnak ve eşittir işaretleri süreyi aşmaz', () => {
+  for (const pattern of ['key="\\', '"=', 'a="', 'token=']) {
+    const row = userRow('x ' + pattern.repeat(Math.ceil(204800 / pattern.length)))
+    const start = Date.now()
+    parseSnapshot(row)
+    expect(Date.now() - start).toBeLessThan(1000)
+  }
+})

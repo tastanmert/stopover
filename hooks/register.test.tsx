@@ -57,7 +57,8 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     id, clock, u, delays: [] as number[], draft: '', cwd: '/work', drop: false, stripContext: false, skipHook: false,
     replaceTranscript: false, toasts: [] as string[], transcript: '/work/main.jsonl',
     source: JSON.stringify({ type: 'user', message: { content: 'keep this' } }), range: [] as (number | undefined)[],
-    times: new Map<string, number>(),
+    times: new Map<string, number>(), links: new Set<string>(),
+    beforeRemove: undefined as ((path: string, version?: number) => void) | undefined,
     noteReads: 0, logReads: 0, disk: new Map<string, string>(), version: 1, corrupt: false, writeError: false, logTries: 0, conflicts: 0,
     records() { return (this.disk.get(logPath) ?? '').split('\n').filter(Boolean).map(line => JSON.parse(line)) },
     beforeCompact: undefined as (() => void) | undefined,
@@ -72,6 +73,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     infoError: false, cwdError: false, clearAt: 1, realPaths: new Map<string, string>(),
     afterNoteRead: undefined as (() => void) | undefined,
     transcriptGate: undefined as Promise<void> | undefined,
+    fallbackGate: undefined as Promise<void> | undefined,
     beforeWrite: undefined as ((path: string) => void) | undefined,
     clears: [] as number[], prompts: [] as string[],
     compacts: [] as (SessionCompactInput & { caller: string })[], commands: [] as string[],
@@ -146,23 +148,27 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('fs.exists', (_, e) => ({ value: data.disk.has(e.path) ||
-    (e.path === root + 'notes' && [...data.disk.keys()].some(path => path.startsWith(e.path + '/'))) }))
+    ((e.path === root + 'notes' || e.path === root + 'leases') && [...data.disk.keys()].some(path => path.startsWith(e.path + '/'))) }))
   on('fs.list', (_, e) => {
     if (e.path === root + 'notes' && data.listError) return { deny: 'disk' }
     const prefix = e.path + '/'
     const names = new Set([...data.disk.keys()].filter(path => path.startsWith(prefix))
       .map(path => path.slice(prefix.length).split('/')[0]!))
     return { value: [...names].map(name => ({ name, kind: data.disk.has(prefix + name) ? 'file' as const : 'dir' as const,
-      mtimeMs: data.times.get(prefix + name) ?? 0, isLink: false, size: 0 })) }
+      mtimeMs: data.times.get(prefix + name) ?? 0, isLink: data.links.has(prefix + name), size: 0 })) }
   })
   // Log writes do not change the lease or note version.
   const version = (path: string) => versions.get(path) ?? data.version
-  on('fs.remove', (_, e) => ({ value: { isDeleted: e.ifVersion === version(e.path) && data.disk.delete(e.path), version: data.version } }))
+  on('fs.remove', (_, e) => {
+    data.beforeRemove?.(e.path, e.ifVersion)
+    return { value: { isDeleted: e.ifVersion === version(e.path) && data.disk.delete(e.path), version: data.version } }
+  })
   on('fs.stat', (_, e) => e.path === data.transcript && data.transcriptMissing ? { deny: 'missing' } :
-    ({ value: { kind: 'file', isLink: e.path === data.transcript && data.transcriptLink,
+    ({ value: { kind: 'file', isLink: data.links.has(e.path) || e.path === data.transcript && data.transcriptLink,
     mtimeMs: data.times.get(e.path) ?? 0, realPath: data.realPaths.get(e.path),
     size: e.path === data.transcript ? data.source.length : data.disk.get(e.path)?.length ?? 0, version: version(e.path) } }))
   on('fs.read', async (_, e) => {
+    if (e.path.endsWith('-fallback.md') && data.fallbackGate) await data.fallbackGate
     if (e.path === data.transcript && data.transcriptGate) await data.transcriptGate
     if (e.path === note) data.noteReads++
     if (e.path === logPath) data.logReads++
@@ -699,7 +705,7 @@ test('Eşik kaydında yeniden kayıt kabuğu, paneli ve Türkçe bildirimi korur
       timers.push({ ms, run })
       return { cancel() {} }
     } },
-    env: { get: () => '/home/test' },
+    env: { get: (name: string) => name === 'HOME' ? '/home/test' : undefined },
     fs: { read: () => '{"language":"tr"}', exists: () => false },
     command: { register: ({ name }: { name: string }) => commands.push(name) },
     config: {
@@ -1035,7 +1041,7 @@ function desktopHost(auto = false, disk = new Map<string, string>(), versions = 
         return { cancel: () => timers.delete(timer) }
       },
     },
-    env: { get: () => '/home/test' },
+    env: { get: (name: string) => name === 'HOME' ? '/home/test' : undefined },
     prompt: { read: () => ({ text: d.draft }), submit: ({ text }: { text: string }) => { d.prompts.push(text); return {} } },
     stopoverRelay: { armPrompt() {}, status: () => ({ injected: true }), disarm() {} },
     command: { register() {}, run: ({ args }: { args: string }) => d.marks.push(args) },
@@ -1124,7 +1130,7 @@ sdkTest('Yedek hiç dönmezse motor sonucu ikinci sürenin sonunda yedeksiz dön
   const d = engine(on, $)
   await start($)
   let release!: () => void
-  d.transcriptGate = new Promise<void>(resolve => { release = resolve })
+  d.fallbackGate = d.transcriptGate = new Promise<void>(resolve => { release = resolve })
   let result: SessionCompactResult | undefined
   const compacting = $.session.compact({ trigger: 'auto', messages }).then(value => { result = value })
   await d.clock.advance(5000)
@@ -1150,6 +1156,11 @@ for (const phase of ['ilk beklemede', 'motor başladıktan sonra']) {
     let release!: () => void
     const gate = new Promise<void>(resolve => { release = resolve })
     d.host.session.info = async () => { await gate; throw Error('disk') }
+    const write = d.host.fs.write
+    d.host.fs.write = (async (path: string, text: string, options: { ifVersion: number }) => {
+      if (path.endsWith('-fallback.md')) throw Error('disk')
+      return write(path, text, options)
+    }) as typeof write
     const logs: string[] = []
     d.host.ui.log = text => {
       if (text.includes('transcript path')) throw Error('logger')
@@ -1273,6 +1284,8 @@ test('İkinci süre sonunda oturum değişirse hatırlatma kaynak oturuma döner
   await d.dispatch('session.start', {})
   const info = d.host.session.info
   d.host.session.info = () => new Promise(() => {})
+  const read = d.host.fs.read
+  d.host.fs.read = (async (path: string) => path.endsWith('-fallback.md') ? new Promise<never>(() => {}) : read(path)) as typeof read
   const compacting = d.deliver()
   await clock.settle()
   await d.advance(5000)
@@ -4057,6 +4070,7 @@ test('Saklama sınırı tüm oturumlarda eski yedekleri ve altıncı kopyayı te
   }
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   expect([...d.disk.keys()].filter(p => p.startsWith(old))).toEqual([old + 'notes.md'])
   expect([...d.disk.keys()].filter(p => p.startsWith(dir))).toHaveLength(18)
   expect(d.disk.has(dir + '2-1-fallback.md')).toBe(false)
@@ -4122,11 +4136,13 @@ test('Başka oturumun hatırlatması eski yedeği korur', async ($, on) => {
   const d = engine(on, $)
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   const saved = [...d.disk.keys()].find(p => p.endsWith('.md'))!
   await d.clock.advance(15 * 24 * 60 * MINUTE)
   d.id = 'other'
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   expect(d.disk.has(saved)).toBe(true)
 })
 
@@ -4317,6 +4333,7 @@ test('Ortak depoda yalnız süresi devam eden devir eski yedeği korur', async (
   await d.clock.advance(now)
   await start($)
   await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
   expect(d.disk.has(active)).toBe(true)
   expect(d.disk.has(expired)).toBe(false)
 })
@@ -4445,6 +4462,7 @@ for (const noFolder of [false, true]) {
       await start($)
     }
     await $.session.compact({ trigger: 'auto', messages })
+    await d.clock.settle()
     expect(d.disk.has(saved)).toBe(true)
     expect(d.disk.has(other)).toBe(true)
   })
@@ -5351,3 +5369,527 @@ sdkTest('Motorun mesaj yedeği araç girdilerini maskeler ve araç sonucunu dı�
   expect(d.disk.get(path)).not.toContain('hidden')
   expect((await send($, 'next')).context?.[0]).toContain(path)
 })
+
+for (const blocked of ['info', 'stat', 'read', 'cwd', 'ikinci kimlik']) {
+  test('Takılan çağrı olay mesajı yedeğini durdurmaz / ' + blocked, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    const stuck = () => new Promise<never>(() => {})
+    const { session, fs } = d.host
+    const { stat, read } = fs
+    if (blocked === 'info') session.info = stuck
+    if (blocked === 'stat') fs.stat = path => path === '/work/main.jsonl' ? stuck() : stat(path)
+    if (blocked === 'read') fs.read = (async (path: string) => path === '/work/main.jsonl' ? stuck() : read(path)) as typeof read
+    if (blocked === 'cwd') session.cwd = stuck
+    if (blocked === 'ikinci kimlik') session.id = async () => { session.id = stuck; return id }
+    let done = false
+    void d.deliver().then(() => { done = true })
+    await clock.settle()
+    await d.advance(5000)
+    await clock.settle()
+    expect(d.compacts).toHaveLength(1)
+    expect(done).toBe(true)
+    const saved = [...d.disk.keys()].find(path => path.endsWith('-fallback.md'))
+    expect(d.disk.get(saved!)).toContain('Devam')
+    expect(d.records().map(r => [r.result, r.backup])).toEqual([['snapshot:fallback', 'messages'], ['compacted', 'messages']])
+  })
+}
+
+for (const winner of ['transkript', 'mesaj']) {
+  test('İlk doğrulanan yedek kullanılır ve geç yazım günlüğü değiştirmez / ' + winner, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    const read = d.host.fs.read
+    let transcript!: () => void
+    let fallback!: () => void
+    const first = new Promise<void>(resolve => { transcript = resolve })
+    const second = new Promise<void>(resolve => { fallback = resolve })
+    let started = false
+    d.host.fs.read = (async (path: string) => {
+      if (path.endsWith('-fallback.md')) { started = true; await second }
+      else if (path.includes('/snapshots/')) await first
+      return read(path)
+    }) as typeof read
+    const compact = d.deliver()
+    await clock.settle()
+    await d.advance(5000)
+    await clock.settle()
+    expect(started).toBe(true)
+    if (winner === 'transkript') transcript()
+    else fallback()
+    await clock.settle()
+    const expected = winner === 'transkript' ? ['compacted'] : ['snapshot:fallback', 'compacted']
+    expect(d.records().map(r => r.result)).toEqual(expected)
+    transcript()
+    fallback()
+    await compact
+    await clock.settle()
+    expect(d.records().map(r => r.result)).toEqual(expected)
+    expect(d.records().at(-1).backup).toBe(winner === 'transkript' ? 'transcript' : 'messages')
+    const reply = await d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as { context?: string[] }
+    const path = [...d.disk.keys()].find(p => p.includes('/snapshots/') && p.endsWith('-fallback.md') === (winner === 'mesaj'))
+    expect(reply.context?.[0]).toContain(path!)
+  })
+}
+
+test('İlk yazımı reddedilen hatırlatma düşen istemden sonra yine teslim edilir', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  const save = d.host.state.set
+  let refused = 0
+  d.host.state.set = (async (...args: Parameters<typeof save>) => {
+    if (!refused && JSON.stringify(args[1]).includes('/snapshots/')) { refused++; throw Error('refused') }
+    return save(...args)
+  }) as typeof save
+  await d.deliver()
+  await clock.settle()
+  expect(refused).toBe(1)
+  const prompt = (drop = false) => d.dispatch('prompt.submit', { origin, text: 'devam' }, e =>
+    drop ? { drop: 'blocked' } : e) as Promise<{ context?: string[] }>
+  await prompt(true)
+  await clock.settle()
+  expect((await prompt()).context?.[0]).toContain('/snapshots/')
+  await clock.settle()
+  expect((await prompt()).context).toBeUndefined()
+})
+
+for (const late of [false, true]) {
+  test('Bellekteki hatırlatma yazımı beklemez, reddedilirse geri gelir / geç yazım ' + late, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    const save = d.host.state.set
+    let release!: () => void
+    const gate = late ? new Promise<void>(resolve => { release = resolve }) : new Promise<never>(() => {})
+    let started = false
+    d.host.state.set = (async (...args: Parameters<typeof save>) => {
+      if (JSON.stringify(args[1]).includes('/snapshots/')) { started = true; await gate }
+      return save(...args)
+    }) as typeof save
+    await d.deliver()
+    await clock.settle()
+    expect(started).toBe(true)
+    const seen: string[] = []
+    const prompt = (drop = false) => d.dispatch('prompt.submit', { origin, text: 'devam' }, e => {
+      seen.push((e as { context?: string[] }).context?.[0] ?? '')
+      return drop ? { drop: 'blocked' } : e
+    })
+    void prompt(true)
+    await clock.settle()
+    expect(seen[0]).toContain('/snapshots/')
+    void prompt()
+    await clock.settle()
+    expect(seen[1]).toBe(seen[0])
+    if (late) release()
+    await clock.settle()
+    expect(JSON.stringify([...d.state])).not.toContain('/snapshots/')
+    void prompt()
+    await clock.settle()
+    await d.advance(1000)
+    await clock.settle()
+    expect(seen[2]).toBe('')
+  })
+
+  test('Disk okuması bir saniyeyi aşarsa hatırlatma sonraki isteme kalır / geç okuma ' + late, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    await d.deliver()
+    await clock.settle()
+    const get = d.host.state.get
+    let release!: () => void
+    const gate = late ? new Promise<void>(resolve => { release = resolve }) : new Promise<never>(() => {})
+    d.host.state.get = (async (...args: Parameters<typeof get>) => {
+      if (args[0].key === 'session') await gate
+      return get(...args)
+    }) as typeof get
+    const prompt = () => d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as Promise<{ context?: string[] }>
+    let done = false
+    void prompt().then(() => { done = true })
+    await clock.settle()
+    await d.advance(1000)
+    await clock.settle()
+    expect(done).toBe(true)
+    d.host.state.get = get
+    if (late) release()
+    await clock.settle()
+    expect((await prompt()).context?.[0]).toContain('/snapshots/')
+    expect((await prompt()).context).toBeUndefined()
+  })
+}
+
+test('Takılı temizlik doğrulanmış yedeği bekletmez ve ikinci tarama başlamaz', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  let scans = 0
+  d.host.fs.list = () => { scans++; return new Promise<never>(() => {}) }
+  for (let i = 1; i <= 2; i++) {
+    await d.advance(1)
+    void d.deliver()
+    await clock.settle()
+    expect(d.compacts).toHaveLength(i)
+    expect(scans).toBe(1)
+    expect(d.records().at(-1).backup).toBe('transcript')
+  }
+})
+
+test('Özet sırasında oturum değişince günlük kaynak kimliğini korur', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  await d.dispatch('session.compact', { trigger: 'auto', messages }, () => {
+    d.id = 'other'
+    return { messages, tokensBefore: 300000, tokensAfter: 30000 }
+  })
+  await clock.settle()
+  expect(d.records().map(r => [r.result, r.session])).toEqual([['compacted', id]])
+  expect(d.toasts).toEqual([])
+  expect(JSON.stringify([...d.state])).not.toContain('/snapshots/')
+})
+
+test('Günlük tarama yalnız bir günden eski, sürümü değişmemiş kira dosyalarını kaldırır', async ($, on) => {
+  const d = engine(on, $)
+  const day = 24 * 60 * MINUTE
+  const dir = root + 'leases/'
+  await d.clock.advance(2 * day)
+  for (const name of ['old.json', 'changed.json', 'link.json', 'bad.name.json', 'other.txt', 'dir.json/child']) {
+    d.disk.set(dir + name, JSON.stringify({ expiresAt: day - 1 }))
+  }
+  d.disk.set(dir + 'broken.json', '{')
+  d.disk.set(dir + 'fresh.json', '{')
+  d.times.set(dir + 'fresh.json', day)
+  d.disk.set(dir + 'boundary.json', JSON.stringify({ expiresAt: day }))
+  d.disk.set(dir + 'active.json', JSON.stringify({ expiresAt: 3 * day }))
+  d.links.add(dir + 'link.json')
+  d.beforeRemove = (path, version) => {
+    if (path === dir + 'changed.json') {
+      expect(version).toBeDefined()
+      d.version++
+    }
+  }
+  await start($)
+  await $.session.compact({ trigger: 'auto', messages })
+  await d.clock.settle()
+  expect([...d.disk.keys()].filter(path => path.startsWith(dir)).map(path => path.slice(dir.length))).toEqual([
+    'changed.json', 'link.json', 'bad.name.json', 'other.txt', 'dir.json/child', 'fresh.json', 'boundary.json', 'active.json',
+  ])
+})
+
+for (const [custom, base] of [
+  ['/srv/claude-is', '/srv/claude-is'], ['/srv/claude-is/', '/srv/claude-is'], ['C:\\Claude', 'C:\\Claude'],
+  ['', '/home/test/.claude'], ['~/.claude-is', '/home/test/.claude'], ['claude-is', '/home/test/.claude'],
+] as const) {
+  test('Dosyalar Claude Code ayar klasörünü izler / ' + (custom || 'boş'), { options: { handoffCards: false } }, async ($, on) => {
+    const d = engine(on, $, { HOME: '/home/test', CLAUDE_CONFIG_DIR: custom })
+    const separator = base.includes('\\') ? '\\' : '/'
+    d.language = '{}'
+    d.disk.set(base + separator + 'settings.json', '{"language":"tr"}')
+    if (base === '/home/test/.claude') d.language = '{"language":"tr"}'
+    await start($)
+    await $.session.compact({ trigger: 'auto', messages })
+    await d.clock.settle()
+    const written = [...d.disk.keys()].filter(path => !path.endsWith('settings.json'))
+    expect(written.some(path => path.includes('snapshots'))).toBe(true)
+    expect(written.some(path => path.endsWith('log.jsonl'))).toBe(true)
+    expect(written.filter(path => !path.includes([base, 'stopover', ''].join(separator)))).toEqual([])
+    // This host resolves C: paths against its own directory, so it cannot find the Windows settings file.
+    if (separator === '/') expect((await command($, 'stopover')).text).toContain('Bağlam')
+  })
+}
+
+test('Transcript takılınca yedek özel ayar klasörüne yazılır', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  d.host.env.get = async name => name === 'HOME' ? '/home/test' : name === 'CLAUDE_CONFIG_DIR' ? '/srv/claude-is' : undefined
+  await d.dispatch('session.start', {})
+  d.host.session.info = () => new Promise<never>(() => {})
+  void d.deliver()
+  await clock.settle()
+  await d.advance(5000)
+  await clock.settle()
+  const saved = [...d.disk.keys()].filter(path => path.endsWith('.md'))
+  expect(saved).toHaveLength(1)
+  expect(saved[0]).toMatch(/^\/srv\/claude-is\/stopover\/snapshots\/.+-fallback\.md$/)
+})
+
+test('Ev dizini hiç gelmezse olay mesajı için konum uydurulmaz', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  d.host.env.get = () => new Promise<never>(() => {})
+  d.host.session.info = () => new Promise<never>(() => {})
+  let returned = false
+  void d.deliver().then(() => { returned = true })
+  await clock.settle()
+  await d.advance(5000)
+  await clock.settle()
+  expect(d.compacts).toHaveLength(1)
+  await d.advance(5000)
+  await clock.settle()
+  expect(returned).toBe(true)
+  expect([...d.disk.keys()]).toEqual([])
+})
+
+test('İkinci yazımın onayı gecikirse önceki hatırlatma da tek kez teslim edilir', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  await d.deliver()
+  await clock.settle()
+  await d.advance(1)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const set = d.host.state.set
+  d.host.state.set = (async (...args: Parameters<typeof set>) => {
+    const value = await set(...args)
+    if (args[0].key === 'session') await gate
+    return value
+  }) as typeof set
+  await d.deliver()
+  await clock.settle()
+  const prompt = () => d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as Promise<{ context?: string[] }>
+  const reply = await prompt()
+  expect(reply.context?.[0]?.split('Snapshot: ')).toHaveLength(3)
+  release()
+  await clock.settle()
+  expect((await prompt()).context).toBeUndefined()
+})
+
+test('Notun eski hali doğrulanınca takılı tarama kart uyarısını geciktirmez', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  d.disk.set(note, peer)
+  await d.dispatch('command.run', { command: 'stopover-note', args: '', origin })
+  await d.dispatch('turn.start', { text: d.prompts[0], turnId: 't1' })
+  let scanning = false
+  d.host.fs.list = () => { scanning = true; return new Promise<never>(() => {}) }
+  let done = false
+  void d.dispatch('tool.call', { tool: 'Bash', command: 'note-edit ' + note + ' 44f2bcda' }, () => {
+    d.disk.set(note, peer.replace('B1', 'değişiklik'))
+    return {}
+  }).then(() => { done = true })
+  await clock.settle()
+  expect(scanning).toBe(true)
+  expect(done).toBe(true)
+  const path = [...d.disk.keys()].find(p => p.includes('/note-before-'))
+  expect(d.disk.get(path!)).toBe(peer)
+  expect(JSON.stringify([...d.state])).toContain(path!)
+})
+
+test('Günlük tarama etkin yerel kirayı bozuk görünse bile korur', async ($, on) => {
+  const d = engine(on, $)
+  await d.clock.advance(2 * 24 * 60 * MINUTE)
+  await start($)
+  d.beforeWrite = path => {
+    if (path.endsWith('-manual.md')) {
+      d.disk.set(leasePath, '{')
+      d.times.set(leasePath, 0)
+    }
+  }
+  d.disk.set(root + 'leases/old.json', '{')
+  await command($, 'stopover-compact')
+  await d.clock.settle()
+  expect(d.disk.has(root + 'leases/old.json')).toBe(false)
+  expect(d.disk.has(leasePath)).toBe(true)
+})
+
+for (const blocked of ['dizin', 'silme reddi', 'silme bekliyor']) {
+  test('Teslim edilen hatırlatma diskte kalsa da tekrarlanmaz / ' + blocked, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    const stuck = new Promise<never>(() => {})
+    if (blocked === 'dizin') Object.assign(d.host, { store: { set: () => stuck } })
+    await d.deliver()
+    await clock.settle()
+    const set = d.host.state.set
+    d.host.state.set = (async (...args: Parameters<typeof set>) => {
+      if (blocked !== 'dizin' && args[0].key === 'session' && JSON.stringify(args[1]).includes('"reminder":null')) {
+        if (blocked === 'silme reddi') throw Error('disk')
+        return stuck
+      }
+      return set(...args)
+    }) as typeof set
+    const seen: string[] = []
+    for (const action of ['ilk', 'boş', 'ikinci', 'üçüncü', 'bağlamı sil', 'yeniden', 'son']) {
+      if (['ikinci', 'üçüncü', 'bağlamı sil'].includes(action)) {
+        await d.advance(1)
+        await d.deliver()
+        await clock.settle()
+      }
+      void d.dispatch('prompt.submit', { origin, text: action }, e => {
+        seen.push((e as { context?: string[] }).context?.[0] ?? '')
+        return action === 'bağlamı sil' ? {} : e
+      })
+      await clock.settle()
+      await d.advance(1000)
+      await clock.settle()
+    }
+    expect(seen.map(text => text.split('Snapshot: ').length - 1)).toEqual([1, 0, 1, 1, 1, 1, 0])
+    expect(seen[5]).toBe(seen[4])
+    expect(seen[2]).not.toBe(seen[0])
+  })
+}
+
+for (const blocked of ['kira', 'günlük']) {
+  test('İstemde iptal diski en çok bir saniye bekler / ' + blocked, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    await d.dispatch('command.run', { command: 'stopover-note', args: '', origin })
+    expect(d.disk.has(leasePath)).toBe(true)
+    const stuck = () => new Promise<never>(() => {})
+    if (blocked === 'kira') d.host.fs.remove = stuck
+    else d.host.fs.write = stuck
+    let done = false
+    void d.dispatch('prompt.submit', { origin, text: 'devam' }, e => e).then(() => { done = true })
+    await clock.settle()
+    await d.advance(1000)
+    await clock.settle()
+    expect(done).toBe(true)
+  })
+}
+
+test('Tur sonu takılı hatırlatma yazımını en çok bir saniye bekler', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  Object.assign(d.host, { store: { set: () => new Promise(() => {}) } })
+  await d.deliver()
+  await clock.settle()
+  let done = false
+  void d.dispatch('turn.complete', { reason: 'answer', turnId: 't1' }).then(() => { done = true })
+  await clock.settle()
+  await d.advance(1000)
+  await clock.settle()
+  expect(done).toBe(true)
+})
+
+test('Mesajla başlayan tur aynı oturumun şeridini kapatır', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  d.measure(270000)
+  const ui = await $.ui.mount(site)
+  expect(await shown(ui)).toContain('270K')
+  await send($, 'devam')
+  await $.turn.start({ text: 'devam', turnId: 't1' })
+  await d.clock.settle()
+  await ui.redraw()
+  expect(await shown(ui)).toBe('')
+  await ui.unmount()
+})
+
+test('Oturum değişince düşen istemin hatırlatması yalnız belleğe döner', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  await d.deliver()
+  await clock.settle()
+  await d.dispatch('prompt.submit', { origin, text: 'ilk' }, async () => {
+    d.id = 'other'
+    await d.dispatch('session.start', {})
+    return { drop: 'blocked' }
+  })
+  await clock.settle()
+  expect(JSON.stringify([...d.state])).not.toContain('/snapshots/')
+  const prompt = () => d.dispatch('prompt.submit', { origin, text: 'next' }, e => e) as Promise<{ context?: string[] }>
+  expect((await prompt()).context).toBeUndefined()
+  d.id = id
+  await d.dispatch('session.start', {})
+  expect((await prompt()).context?.[0]).toContain('/snapshots/')
+  expect((await prompt()).context).toBeUndefined()
+})
+
+for (const blocked of ['uyku reddi', 'uyku reddi ve geç kimlik', 'geç HOME', 'geç saat', 'takılı saat']) {
+  test('Olay mesajlarının yedeği ilk beklemeden bağımsızdır / ' + blocked, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    await d.dispatch('session.start', {})
+    d.host.session.info = () => new Promise(() => {})
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const refused = blocked.startsWith('uyku reddi')
+    if (blocked.endsWith('kimlik')) d.host.session.id = async () => { await gate; return id }
+    if (refused) d.host.clock.sleep = async () => { throw Error('refused') }
+    if (blocked === 'geç HOME') d.host.env.get = async name => { await gate; return name === 'HOME' ? '/home/test' : undefined }
+    if (blocked.endsWith('saat')) d.host.clock.now = async () => { await gate; return 5001 }
+    let done = false
+    void d.deliver().then(() => { done = true })
+    await clock.settle()
+    if (!refused) await d.advance(5000)
+    await clock.settle()
+    expect(d.compacts).toHaveLength(1)
+    if (blocked !== 'takılı saat') release()
+    await clock.settle()
+    const saved = [...d.disk.keys()].find(path => path.endsWith('-fallback.md'))
+    expect(d.disk.get(saved!)).toContain('Devam')
+    expect(done).toBe(true)
+    if (!refused) {
+      const reply = await d.dispatch('prompt.submit', { origin, text: 'devam' }, e => e) as { context?: string[] }
+      expect(reply.context?.[0]).toContain(saved!)
+    }
+  })
+}
+
+test('Transkript okunamaz ve mesaj yazılamazsa bilinen yol hatırlatmada kalır', async (_, on) => {
+  const clock = mock.clock(on)
+  const d = desktopHost()
+  await d.dispatch('session.start', {})
+  const read = d.host.fs.read
+  d.host.fs.read = (async (path: string) => path === '/work/main.jsonl' ? new Promise<never>(() => {}) : read(path)) as typeof read
+  d.host.fs.write = async () => { throw Error('disk') }
+  const result = d.deliver()
+  await clock.settle()
+  await d.advance(5000)
+  await clock.settle()
+  await d.advance(5000)
+  await result
+  await clock.settle()
+  const reply = await d.dispatch('prompt.submit', { origin, text: 'devam' }, e => e) as { context?: string[] }
+  expect(reply.context?.[0]).toContain('Full transcript: /work/main.jsonl')
+  expect(reply.context?.[0]).not.toContain('Snapshot:')
+})
+
+for (const restored of [false, true]) {
+  test('Temizlik teslimi bekleyen dosyayı korur / geri yazıldı ' + restored, async (_, on) => {
+    const clock = mock.clock(on)
+    const d = desktopHost()
+    const dir = root + 'snapshots/' + id
+    Object.assign(d.host, { store: { keys: async () => [], set: async () => {}, delete: async () => {} } })
+    await d.dispatch('session.start', {})
+    await d.deliver()
+    await clock.settle()
+    const path = [...d.disk.keys()].find(p => p.startsWith(dir))!
+    await d.advance(15 * 24 * 60 * MINUTE)
+    let drop!: () => void
+    const gate = new Promise<void>(resolve => { drop = resolve })
+    const prompt = d.dispatch('prompt.submit', { origin, text: 'devam' }, async () => {
+      await gate
+      return { drop: 'blocked' }
+    })
+    await clock.settle()
+    let release!: () => void
+    let checking = false
+    const wait = new Promise<void>(resolve => { release = resolve })
+    const stat = d.host.fs.stat
+    d.host.fs.list = async folder => folder === dir ? [{ name: path.slice(dir.length + 1), kind: 'file', mtimeMs: 0, isLink: false, size: 1 }] : []
+    d.host.fs.stat = async file => {
+      if (file === path) { checking = true; await wait }
+      return { ...await stat(file), mtimeMs: 0 }
+    }
+    await d.deliver()
+    await clock.settle()
+    expect(checking).toBe(true)
+    if (restored) { drop(); await prompt; await clock.settle() }
+    release()
+    await clock.settle()
+    expect(d.disk.has(path)).toBe(true)
+    drop()
+    await prompt
+  })
+}

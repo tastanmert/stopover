@@ -1,4 +1,4 @@
-# Stopover 2.0.1
+# Stopover 2.0.2
 
 ## User actions
 
@@ -42,9 +42,11 @@ Note checks and card turns apply only when cards are enabled.
 - Reuse the last answer's verified update for Auto or cold-cache handoff. Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Recheck the unique matching heading and block before every `/clear`. If verification fails, leave the session open. Preserve the paths and any owned card for ten minutes, including after `failed:clear`. Bind only when the source session clears into a different ID. Cancel on resume or fork.
 - Retry transient compaction errors after 5 seconds, 30 seconds and 2 minutes without another card turn. Stop polling for a free session after ten minutes. Show a skip reason and stop. Requeue an expired desktop marker once. Record success if Claude finishes while the user types.
 - Forward engine `auto` and unmarked `manual` events unchanged after waiting up to 5 seconds for the backup. Include setup in that wait. Forward even if setup or the backup fails. A refused timer ends the wait immediately. Skip precomputation and subagents.
-- Discard transcript and live message reads that finish after forwarding. Use messages supplied with the event if available. After success, allow up to 5 more seconds for a pending backup. Omit later backups from the reminder.
+- Discard transcript and live message reads that finish after forwarding. On timeout or timer refusal, start an independent backup from available event messages. Allow a late home directory lookup. Keep the known transcript path if the read stalls and the message backup fails. Use the first verified backup and ignore later results. After success, allow up to 5 more seconds for a pending backup. Omit later backups from the reminder.
+- Verify snapshots by reading them back. Run one cleanup scan at a time in the background. Check for pending or restored reminders before removing a file. Protect new files. On the daily scan, remove regular `leases/<session>.json` files more than 24 hours past expiry using `ifVersion`. For malformed leases use the modification time. Skip symlinks and active local leases.
+- Mask cookie headers and curl cookie options. Handle escaped quotes in password flags and recognize secret fields such as `access_token_prod`. Include versioned Discord webhook URLs. Preserve token counts and keyboard settings.
 - Mask Telegram bot tokens with 6 to 10 digit IDs, including those in API URLs. Mask Slack and GovSlack webhook URLs with `T…/B…/…` paths. Preserve trailing path segments.
-- Queue available paths for the first human prompt in the source session before returning success. Keep an unsaved reminder in memory across session switches until delivery or plugin exit. Return the engine result without waiting for logging or a window refresh. Include the Grep reminder when a backup or transcript path is available. Include the note path only with cards enabled. If Claude compacts first, avoid a second summary.
+- Queue available paths for the first human prompt in the source session before returning success. Keep an unsaved reminder in memory across session switches until delivery or plugin exit. Deliver pending reminders without waiting for their writes. Allow one second for disk lookup and cancellation in parallel. Limit the wait for reminder writes at turn completion to one second. Suppress delivered copies even when deletion fails. Restore reminders on dropped prompts or stripped context, writing only in the original session. Log success under the original session ID. Return the engine result without waiting for logging or a window refresh. Include the Grep reminder when a backup or transcript path is available. Include the note path only with cards enabled. If Claude compacts first, avoid a second summary.
 
 ## Log results
 

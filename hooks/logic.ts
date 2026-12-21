@@ -98,7 +98,7 @@ export function maxThreshold(u: SessionUsage | undefined, engine?: EngineLimits)
 
 export function cacheReadRate(model: string) {
   if (/(?:^|[^a-z0-9])(?:fable|mythos)[ _-]*5[.-][12](?![a-z0-9])/i.test(model)) return 0.025
-  if (/(?:^|[^a-z0-9])(?:opus|sonnet)[ _-]*5[.-]5(?![a-z0-9])/i.test(model)) return 0.05
+  if (/(?:^|[^a-z0-9])(?:opus|sonnet)[ _-]*5[.-][56](?![a-z0-9])/i.test(model)) return 0.05
   return 0.1
 }
 
@@ -427,22 +427,60 @@ function limit(text: string, max: number, suffix = shortened) {
 const assignmentValue = /(?:"(?:\\[\s\S]|[^"\\])*(?:"|(?![\s\S]))|'(?:\\[\s\S]|[^'\\])*(?:'|(?![\s\S]))|[^\r\n]*)/.source
 const envAssignment = new RegExp(/^([ \t]*(?:export[ \t]+)?[\w.-]+[ \t]*=(?!=)[ \t]*)/.source + assignmentValue, 'gm')
 const upperAssignment = new RegExp(/^([ \t]*(?:export[ \t]+)?[A-Z_][A-Z0-9_]*[ \t]*=(?!=)[ \t]*)/.source + assignmentValue, 'gm')
-const secretAssignment = new RegExp(/^([ \t]*(?:export[ \t]+)?(?=[\w.-]*(?:secret|token|key|password|passwd|pwd|auth|credential))[\w.-]+[ \t]*[=:](?!=)[ \t]*)/.source + assignmentValue, 'gim')
+// Keep whole-line masking for legacy assignments, except ordinary names and counters.
+const ordinaryName = /(?:author|authority|keyword|tokenizer|(?:keys|tokens)(?=[ \t]*[=:][ \t]*\d+[ \t]*$)|keyboard|key_name|token_?count|tokens(?:Before|After)|(?:input|output|total|max|cache_read_input|cache_creation_input)_tokens|--passwd|--pwd)[ \t]*[=:]/.source
+const secretAssignment = new RegExp('^(' + /[ \t]*(?:export[ \t]+)?/.source + '(?!' + ordinaryName + ')' +
+  /(?=[\w.-]*(?:secret|token|key|password|passwd|pwd|auth|credential))[\w.-]+[ \t]*[=:](?!=)[ \t]*/.source + ')' + assignmentValue, 'gim')
+const quoted = /"(?:\\[\s\S]|[^"\\])*(?:"|$)|'(?:\\[\s\S]|[^'\\])*(?:'|$)/.source
+const option = new RegExp(/((?:--(?:[\w-]{1,64}[-_]|api|access|private|secret|client)?(?:token|key|secret|password|passwd|pwd)|\bauthorization)\b["']?(?:[ \t]*[=:][ \t]*|[ \t]+))(?:Basic[ \t]+|Bearer[ \t]+)?/.source +
+  '(?:' + quoted + '|\\S+)', 'gi')
+// An unquoted value can run into the next assignment, as in key=1,password="...".
+const secretSuffix = new RegExp(/((?<![\w-])[\w-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTHORIZATION)["']?[ \t]*[=:]\s*)/.source +
+  String.raw`(?:${quoted}|[^\s"']+(?:(?<=(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTHORIZATION)[=:])\s*(?:${quoted}))?)`, 'gi')
+const cookieField = new RegExp(/(\b(?:set-)?cookie["'][ \t]*:\s*)/.source +
+  String.raw`(?:\[(?:${quoted}|[^\]"'])*(?:\]|$)|${quoted}|\S+)`, 'gi')
+const cookieFlag = new RegExp(/((?:^|\s)(?:-b|--cookie)(?:[ \t]+|=))/.source + '(?:' + quoted + '|\\S+)', 'g')
+
+// Only parse a value after checking its name. An outer object can contain other secret fields.
+function redactFields(text: string) {
+  const field = /(?<![\w.-])([\w.-]+)["']?[ \t]*[=:]\s*/g
+  const value = new RegExp(quoted + /|[^\s"',;{}&]+/.source, 'y')
+  let result = ''
+  let start = 0
+  for (let match; (match = field.exec(text));) {
+    const name = match[1]!
+    if (/^(?:token_?count|key_name)$/i.test(name)) continue
+    const parts = name.replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    // Bare auth also names modules and scripts, so require auth=value or a quoted value.
+    const auth = /^_?auth$/i.test(name) && (match[0].endsWith('=') || /["']/.test(text.charAt(field.lastIndex)))
+    if (!auth && !/(?:^|[_.-])(?:secret|token|key|password|passwd|pwd|credentials?)(?:[_.-]|$)/i.test(parts)) continue
+    value.lastIndex = field.lastIndex
+    if (!value.test(text)) continue
+    result += text.slice(start, field.lastIndex) + '[redacted]'
+    start = field.lastIndex = value.lastIndex
+  }
+  return result + text.slice(start)
+}
 
 function redact(text: string) {
   // An explicitly pasted environment file can use arbitrary variable names.
   const assignment = /(?:^|[^\w])\.env\b/i.test(text) ? envAssignment : upperAssignment
-  return text
+  const masked = text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]')
     .replace(/^[ \t]*\x60{3,}(?:dotenv|\.?env)\b[^\n]*\n[\s\S]*?(?:\n[ \t]*\x60{3,}|(?![\s\S]))/gim, '[redacted]')
     .replace(assignment, '$1[redacted]')
     .replace(secretAssignment, '$1[redacted]')
-    .replace(/((?:--(?:[\w-]{1,64}-)?(?:token|key|secret|password)|\bauthorization)\b["']?(?:[ \t]*[=:][ \t]*|[ \t]+))(?:Basic[ \t]+|Bearer[ \t]+)?(?:"[^"]*"|'[^']*'|[^\s]+)/gi, '$1[redacted]')
+    .replace(option, '$1[redacted]')
     .replace(/(\b[a-z][\w+.-]{0,31}:\/\/[^/\s:@]+:)[^/\s@]+@/gi, '$1[redacted]@')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
-    .replace(/(?<![\w-])(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|glpat-[\w-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|sbp_[a-f0-9]{40}|sb_secret_[\w-]{16,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|SG\.[\w-]{16,}\.[\w-]{16,}|xapp-\d+-[A-Za-z0-9-]{8,}|https:\/\/hooks\.slack(?:-gov)?\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9_-]+|https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[\w-]+)/g, '[redacted]')
+    .replace(/(?<![\w-])(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[\w-]{35}|glpat-[\w-]{16,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,}|sbp_[a-f0-9]{40}|sb_secret_[\w-]{16,}|npm_[A-Za-z0-9]{36}|hf_[A-Za-z0-9]{30,}|ya29\.[\w-]{20,}|SG\.[\w-]{16,}\.[\w-]{16,}|xapp-\d+-[A-Za-z0-9-]{8,}|https:\/\/hooks\.slack(?:-gov)?\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9_-]+|https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[\w-]+)/g, '[redacted]')
     .replace(/(?:(?<![\w-])|(?<=\/bot))\d{6,10}:[A-Za-z0-9_-]{35}(?![\w-])/g, '[redacted]')
-    .replace(/((?<![\w-])[\w-]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|AUTHORIZATION)["']?[ \t]*[=:]\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|[^\s"']+)/gi, '$1[redacted]')
+    .replace(secretSuffix, '$1[redacted]')
+    .replace(cookieField, '$1[redacted]')
+    .replace(/(?:^|[ \t;&|])curl\b(?:\\\r?\n|[^"';&|\r\n]|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')*/gm,
+      command => command.replace(cookieFlag, '$1[redacted]'))
+    .replace(/('(?:set-)?cookie:[ \t]*)[^'\r\n]*|("(?:set-)?cookie:[ \t]*)(?:\\[^\r\n]|[^"\\\r\n])*|(\b(?:set-)?cookie:[ \t]*)[^\r\n]*/gi, '$1$2$3[redacted]')
+  return redactFields(masked)
 }
 
 type Task = { content: string; status: string }
