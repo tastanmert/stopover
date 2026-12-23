@@ -1,10 +1,23 @@
-# Stopover 2.0.3
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/header-dark.svg">
+    <img src="assets/header-light.svg" width="440" alt="Stopover">
+  </picture>
+</h1>
 
-<img src=".claude-plugin/icon.png" width="88" alt="">
+Version 2.0.3
 
 Stopover saves a searchable Markdown snapshot just before Claude Code compacts the conversation. Your next message gives Claude the available paths as hidden context, with a reminder to use Grep for missing details.
 
 Claude Code decides when to compact unless you run `/compact` yourself or opt into Stopover's Auto mode. The default setup makes no extra model call and leaves shared notes alone.
+
+![Terminal recording: the context row passes the limit, /stopover-compact shrinks the conversation, and Claude lists its earlier fixes after searching the snapshot.](assets/demo.gif)
+
+The automatic limit is recalculated after a compaction, so the second number in the row changes too.
+
+The same row sits above the prompt box in the Claude desktop app. Here `meter` is set to `always`, which keeps it visible below the limit.
+
+![Claude desktop app: the row above the prompt box reads Context 127K / 211K (auto), with a Settings button on the right.](assets/app.png)
 
 ## Upgrading from 1.x
 
@@ -19,8 +32,6 @@ In a 45-day review, cards added 2 of 104 tracked details beyond the summaries ac
 The snapshot includes recent user messages verbatim, apart from masking and marked cuts. It lists absolute paths from file edits and recent Bash commands. It also records open tasks and the last assistant reply. Stopover reads up to the last 4 MiB of the transcript and limits each Markdown snapshot to 64,000 characters.
 
 With cards enabled, each session has its own section in the project note. `/stopover-handoff` verifies the updated section on disk before clearing. Your first message in the new session carries that section as hidden context. A cold-cache handoff can reuse a verified update from the last answer.
-
-![Terminal demo with handoffCards enabled. Stopover verifies the note before compacting.](assets/demo.gif)
 
 When you run `/compact` or Claude Code compacts on its own, Stopover waits up to five seconds for a backup. Claude Code proceeds immediately if setup fails or it refuses the timer. If the timer expires or Claude Code refuses it, Stopover tries to save the messages supplied with the event. After compaction succeeds, Stopover can wait up to five more seconds for the first verified backup. A later file may appear on disk without a link in the reminder.
 
@@ -77,6 +88,8 @@ If you set `CLAUDE_CONFIG_DIR` to an absolute path, Stopover uses that directory
 At the limit, choose **Compact & continue**. With cards enabled, you can also choose **Start fresh**. **Hide** dismisses the row until the context crosses the limit again. When Claude Code compacts on its own, Stopover announces it and mentions the backup if it saved one. Check **History** or `/stopover` for before and after sizes.
 
 Open **Settings** to change the alert limit and mode for all sessions. With cards enabled, this panel also offers **Just save a note**. Auto is the default alert limit. The fixed presets are 150K, 250K, 400K and 600K. Select a dimmed preset to see the current model's limit. If there's room, **History** shows the last three actions with their local times. After the first measured reply following compaction, history shows the full input context. Older entries still show the summary count. Choose **Settings** again to close the panel.
+
+![The open Settings panel in the desktop app: alert limit presets with Auto selected, Manual and Auto modes with Auto selected, and a history of three compactions.](assets/app-settings.png)
 
 The automatic limit uses the session's base context and how fast it grows per model call, adjusted for the model's cache prices and cache lifetime. On Haiku 5.5 it aims for 85K or 95K when possible because a prompt over 100K costs five times as much for the whole request. If the measured base leaves too little room, especially in a 200K window, Stopover tells you once and leaves compaction to Claude Code.
 

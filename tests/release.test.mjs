@@ -18,7 +18,7 @@ test('version matches across README, manifests and marketplace', () => {
   assert.deepEqual(engines, { 'claude-code': '>=2.1.345' })
   assert.deepEqual(relay.engines, engines)
   assert.ok(readme.includes('Claude Code 2.1.345 or later'))
-  assert.ok(readme.startsWith('# Stopover ' + version + '\n'))
+  assert.ok(readme.startsWith('<h1>\n') && readme.includes('</h1>\n\nVersion ' + version + '\n'))
   assert.ok(read('docs/design.md').startsWith('# Stopover ' + version + ' design\n'))
   assert.ok(read('docs/stopover-spec.md').startsWith('# Stopover ' + version + '\n'))
   assert.ok(readme.includes('\n## ' + version + '\n\n- '))

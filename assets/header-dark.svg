@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320">
+  <title>Stopover</title>
+  <g transform="translate(24.0 40) scale(0.23438)">
+  <defs><clipPath id="tile"><rect width="1024" height="1024" rx="228"/></clipPath></defs>
+  <g clip-path="url(#tile)">
+    <rect width="1024" height="1024" fill="#F2C230"/>
+    <path d="M768 192 H416 A160 160 0 0 0 416 512 H608 A160 160 0 0 1 608 832 H256" fill="none" stroke="#13231F" stroke-width="128" stroke-linecap="round"/>
+    <circle cx="512" cy="512" r="152" fill="#13231F"/>
+    <circle cx="512" cy="512" r="88" fill="#FFFFFF"/>
+  </g>
+  </g>
+  <g transform="translate(312.0 226.3) scale(0.9335)">
+    <path d="M97 -142 H48.5 A35.5 35.5 0 0 0 48.5 -71 H64 A35.5 35.5 0 0 1 64 0 H13 M146.5 -136 V-30 A30 30 0 0 0 176.5 0 H190.5 M124.5 -94 H190.5 M215.5 -47 A47 47 0 1 1 309.5 -47 A47 47 0 1 1 215.5 -47 Z M352.5 -47 A47 47 0 1 1 446.5 -47 A47 47 0 1 1 352.5 -47 Z M352.5 -107 V46 M484.5 -47 A47 47 0 1 1 578.5 -47 A47 47 0 1 1 484.5 -47 Z M730.5 -47 H824.5 A47 47 0 1 0 812.5 -15.5 M867.5 13 V-107 M867.5 -40 A54 54 0 0 1 921.5 -94 H925.5" fill="none" stroke="#F4F1E8" stroke-width="27"/>
+    <path d="M596.5 -107 H625.5 L654.5 -29 L683.5 -107 H712.5 L669.5 13 H639.5 Z" fill="#F4F1E8"/>
+  </g>
+</svg>
