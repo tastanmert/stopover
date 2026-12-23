@@ -1,11 +1,12 @@
 // Parts adapted from cache-maxxing (MIT) by 5m0k3: https://github.com/5m0k3/cache-maxxing
 import { atom, memberOf, read, update } from 'claude-code'
-import type { EngineInterface, Register, SessionMessage, SessionCompacted, SessionCompactResult, SessionUsage } from 'claude-code'
+import type { EngineInterface, Register, SessionMessage, SessionCompacted, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage, Timer } from 'claude-code'
 import type { StopoverLive, StopoverSession } from '../types'
 import { absolutePath, CARD_READY, HANDOFF_READY, cardHeading, cardPlaceholder, cardPrompt, verifyCard, checked, desktopFallback,
   contextBase, detectLanguage, IDLE_MIN, IDLE_NOTE_DELAY, initial, instructions, maxThreshold, meter, MINUTE, mismatch, settings,
   sections, changes, orderedKeys, cardWindow, previewEdit, foreignParts, toolEvidence, type ToolEvidence, type EngineLimits,
-  recheckCard, sameNote, sessionCard, snapshotMarkdown, threshold, tokens, coldCache, BACKUP_WAIT } from './logic'
+  recheckCard, sameNote, sessionCard, snapshotMarkdown, threshold, tokens, coldCache, BACKUP_WAIT,
+  agentNote, autoAlert, compactPercent, errorSummary, hostHold, retriesSpent, retryDelay, retryKind, waitsForAnswer } from './logic'
 import { messages } from './i18n'
 import type { Language } from './i18n'
 import { createStopover } from './runtime'
@@ -185,6 +186,7 @@ function stopLease($: EngineInterface, app: Stopover, job: Job, problem: LeasePr
 }
 
 async function releaseLease($: EngineInterface, attempt: Attempt) {
+  attempt.watch?.cancel()
   const lease = attempt.lease
   if (!lease) return
   attempt.lease = undefined
@@ -457,14 +459,14 @@ async function backup($: EngineInterface, app: Stopover, attempt: Attempt, fallb
 }
 
 // clock.after never calls back on refusal. A rejected sleep ends the wait immediately.
-async function within<T>($: EngineInterface, work: Promise<T>, ms = BACKUP_WAIT): Promise<T | undefined | null> {
+async function within<T>($: EngineInterface, work: Promise<T>, ms = BACKUP_WAIT, name = ms === BACKUP_WAIT ? 'backup timer' : 'reminder read'): Promise<T | undefined | null> {
   let timer: AbortController | undefined
   try {
     timer = new AbortController()
     const timeout = $.clock.sleep(ms, { signal: timer.signal }).then(() => undefined)
     return await Promise.race([work, timeout])
   } catch (error) {
-    compactDebug($, ms === BACKUP_WAIT ? 'backup timer' : 'reminder read', error)
+    compactDebug($, name, error)
     return null
   } finally { timer?.abort() }
 }
@@ -480,7 +482,7 @@ async function audit($: EngineInterface, app: Stopover, a: Attempt, result: stri
     const line = JSON.stringify({
       attempt: a.attempt, card: a.card, backup: a.backup,
       at: new Date(await $.clock.now()).toISOString(), session: a.id, kind: a.kind, trigger: a.trigger, result,
-      tokensBefore: r?.tokensBefore ?? a.tokensBefore ?? null, tokensAfter: r?.tokensAfter ?? null,
+      tokensBefore: r?.tokensBefore ?? a.tokensBefore ?? null, tokensAfter: r?.tokensAfter ?? null, error: a.error,
     })
     await writeLog($, app, path, rows => [...rows.slice(-1999), line])
     return a.attempt
@@ -597,7 +599,7 @@ async function measure($: EngineInterface, app: Stopover, id: string, drawing = 
   if (!drawing && u.context.tokens !== undefined && !context.afterCompact &&
       ((context.firstContext === undefined && engine?.base !== undefined) || context.awaitingContext || context.contextUpdates?.length) &&
       await current($, app, id, generation)) {
-    await observeContext($, app, id, u, context.pendingContext, undefined, 0)
+    await within($, observeContext($, app, id, u, context.pendingContext, undefined, 0), BACKUP_WAIT, 'context')
     context = await getState($, id)
   }
   if (!drawing && await current($, app, id, generation)) await checkRoom($, app, id, u, engine, context)
@@ -613,6 +615,8 @@ function cancelAutoTimers(app: Stopover) {
   app.autoTimer = undefined
   app.idleTimer?.cancel()
   app.idleTimer = undefined
+  app.lookTimer?.cancel()
+  app.lookTimer = undefined
 }
 
 async function disarm($: EngineInterface) {
@@ -640,45 +644,98 @@ async function cancel($: EngineInterface, app: Stopover, result: string, keepHan
     app.handoff = undefined
   }
   const awaitingClear = keepHandoff && app.handoff?.attempt === attempt
-  if (resetWork(app)) await disarm($)
+  const watched = app.config.mode === 'auto' && result !== 'skipped:session-changed' && !!(attempt || waitingAtLimit || app.lookTimer)
+  const armed = resetWork(app)
+  // This ended every timer. A prompt can still be dropped, and a host call below can fail or never settle.
+  const watchedId = watched ? attempt?.id ?? await $.session.id().catch(() => undefined) : undefined
+  const settled = watchedId ? look($, app, watchedId, app.generation, GUARD) : () => {}
+  if (armed) await disarm($)
   if (card) await removePlaceholder($, card)
   if (attempt) await releaseLease($, attempt)
-  if (!attempt && waitingAtLimit && (result === 'skipped:edit' || result === 'skipped:user-turn')) {
-    const id = await $.session.id()
-    return retryAuto($, app, { id, trigger: 'limit', kind: 'auto-compact' }, result)
-  }
+  let attempts: number | undefined
+  const automatic = attempt ? attempt.kind === 'auto-compact' : waitingAtLimit && ['skipped:edit', 'skipped:user-turn'].includes(result)
   if (attempt && !awaitingClear) {
     await (attempt.started ??= audit($, app, attempt, 'started').then(() => undefined))
     await audit($, app, attempt, result)
-    if (attempt.kind === 'auto-compact') return retryAuto($, app, attempt, result)
+  }
+  if (automatic && !awaitingClear) {
+    attempts = await retryAuto($, app, attempt ?? { id: await $.session.id(), trigger: 'limit', kind: 'auto-compact' }, result)
+  }
+  if (automatic || retryKind(result) !== 'input') settled()
+  return attempts
+}
+
+// Records what Auto does next and returns the failed attempts of this crossing.
+async function rememberRetry($: EngineInterface, app: Stopover, attempt: Attempt, result: string) {
+  const { id, trigger } = attempt
+  const base = retryKind(result)
+  // A note turn was spent even though the summary was never asked for.
+  const kind = base === 'wait' && attempt.turnStarted ? 'backoff' : base
+  if (kind === 'done' || kind === 'engine' || !trigger || await $.session.id() !== id) return
+  const now = await $.clock.now()
+  let alerted = false
+  const state = await change($, id, s => {
+    alerted = !!autoAlert(app.config, s, app.language)
+    const { attempts: failed = 0, nextAt: planned = null, last } = s.auto ?? {}
+    const attempts = failed + (kind === 'backoff' ? 1 : 0)
+    const repeated = !!last && retryKind(last.slice(last.indexOf(':') + 1)) === kind
+    // A busy conversation must not keep moving the next attempt away.
+    const nextAt = kind === 'answer' ? null : kind === 'input' && planned !== null && planned > now ? planned
+      : Math.max(planned ?? 0, now + retryDelay(kind, attempts, repeated))
+    return { ...s, cardInterruptedAt: kind === 'input' && attempt.turnStarted ? now : s.cardInterruptedAt,
+      auto: { noBackupNotified: s.auto?.noBackupNotified, attempts, nextAt, last: trigger + ':' + result,
+        // Typing or an unrelated turn does not make a failing summary any better.
+        waits: kind === 'backoff' ? retriesSpent(attempts, attempt.turnStarted) : kind !== 'answer' && s.auto?.waits } }
+  })
+  if (!alerted && autoAlert(app.config, state, app.language)) app.dismissed = undefined
+  const attempts = state.auto?.attempts ?? 0
+  if (kind === 'backoff' && attempts === 3) $.ui.toast(messages[app.language].gaveUp)
+  return attempts
+}
+
+async function retryAuto($: EngineInterface, app: Stopover, attempt: Attempt, result: string) {
+  const { generation } = app
+  const attempts = await rememberRetry($, app, attempt, result)
+  if (attempts === undefined || retryKind(result) === 'answer') return attempts
+  if (['skipped:user-turn', 'skipped:edit', 'skipped:replaced'].includes(result)) {
+    // The end of the person's turn, or an emptied prompt box, comes first as a rule. A dropped prompt or a local command brings neither.
+    const nextAt = (await getState($, attempt.id)).auto?.nextAt ?? 0
+    recheck($, app, attempt.id, generation, Math.max(0, nextAt - await $.clock.now()))
+  } else await scheduleAuto($, app, attempt.id, app.generation)
+  return attempts
+}
+
+// One line for each new reason, so a crossing that is not compacted never goes unrecorded.
+async function defer($: EngineInterface, app: Stopover, id: string, tokensBefore: number | undefined, reason: string, error?: unknown) {
+  if (app.deferred === reason) return
+  app.deferred = reason
+  await audit($, app, { id, kind: 'auto-compact', trigger: 'limit', tokensBefore,
+    ...(error === undefined ? {} : { error: errorSummary(error) }) }, 'deferred:' + reason)
+}
+
+const GUARD = 7 * MINUTE
+
+// Look again later. The next look is set before the work starts, so a call that fails or never settles cannot end the watch.
+function look($: EngineInterface, app: Stopover, id: string, generation: number, delay: number, turnId?: string, ended?: TurnEnd) {
+  const timer = $.clock.after(delay, async () => {
+    if (app.lookTimer !== timer || generation !== app.generation) return
+    const settled = look($, app, id, generation, GUARD, turnId, ended)
+    try { if (await $.session.id() === id) await scheduleAuto($, app, id, generation, turnId, ended) }
+    catch (error) { return debug($, 'auto-compact', error) }
+    settled()
+  })
+  app.lookTimer?.cancel()
+  app.lookTimer = timer
+  return () => {
+    timer.cancel()
+    if (app.lookTimer === timer) app.lookTimer = undefined
   }
 }
 
-const interruptions = ['skipped:edit', 'skipped:user-turn', 'skipped:interrupted', 'skipped:replaced']
-
-async function retryAuto($: EngineInterface, app: Stopover, attempt: Attempt, result: string) {
-  const { id, trigger } = attempt
-  const interrupted = interruptions.includes(result)
-  if (!interrupted && !result.startsWith('failed:') && !['skipped:blocked', 'skipped:compact'].includes(result)) return
-  if (await $.session.id() !== id) return
-  const now = await $.clock.now()
-  const state = await change($, id, s => {
-    const attempts = (s.auto?.attempts ?? 0) + (interrupted || result === 'skipped:compact' ? 0 : 1)
-    const last = s.auto?.last ?? ''
-    const delay = interrupted ? (interruptions.some(code => last.endsWith(code)) ? 5 : 1) : attempts === 1 ? 1 : 5
-    const done = result === 'skipped:compact' || attempts >= 3 ||
-      (result === 'failed:card-submit' && last.endsWith(result))
-    return { ...s, cardInterruptedAt: interrupted && attempt.turnStarted ? now : s.cardInterruptedAt,
-      auto: { noBackupNotified: s.auto?.noBackupNotified, attempts, nextAt: done ? null : Math.max(s.auto?.nextAt ?? 0, now + delay * MINUTE), last: trigger + ':' + result } }
-  })
-  if (!interrupted && state.auto && state.auto.attempts >= 3) {
-    await audit($, app, attempt, 'auto:gave-up')
-    $.ui.toast(messages[app.language].gaveUp)
-    return true
-  }
-  if (state.auto?.nextAt && !['skipped:user-turn', 'skipped:edit', 'skipped:replaced'].includes(result)) {
-    await scheduleAuto($, app, id, app.generation)
-  }
+function recheck($: EngineInterface, app: Stopover, id: string, generation: number, delay: number, turnId?: string, ended?: TurnEnd) {
+  if (app.config.mode !== 'auto' || generation !== app.generation) return
+  cancelAutoTimers(app)
+  look($, app, id, generation, delay, turnId, ended)
 }
 
 // A successful /clear can change the session before classic.SessionStart arrives.
@@ -700,16 +757,25 @@ async function refresh($: EngineInterface) {
   await update($, tick, n => n + 1)
 }
 
-async function stop($: EngineInterface, app: Stopover, job: Job, result: string, message: string) {
+async function stop($: EngineInterface, app: Stopover, job: Job, result: string, message: string, error?: unknown) {
   if (job.generation !== app.generation) return message
+  const attempt = activeAttempt(app)
+  if (error !== undefined && attempt) attempt.error = errorSummary(error)
+  const hold = hostHold(error)
+  if (hold) {
+    result = hold === 'stopped' ? 'skipped:stopped' : 'skipped:host-wait'
+    message = messages[app.language][hold === 'stopped' ? 'stopped' : 'hostWait']
+  }
   if ((result.startsWith('failed:card') || result === 'failed:note') && app.freshCard?.turnId === app.card?.turnId) app.freshCard = undefined
-  const gaveUp = await cancel($, app, result)
+  const attempts = await cancel($, app, result)
   if (result === 'skipped:other-process' || result === 'skipped:lease-error') {
     const key = result === 'skipped:other-process' ? 'conflictId' : 'leaseErrorId'
     if (!job.auto || app[key] !== job.id) $.ui.toast(message)
     app[key] = job.id
-  } else if (!gaveUp && (!job.auto || result === 'skipped:compact')) $.ui.toast(message)
+  } else if (!job.auto || (result === 'skipped:compact' && attempts === 1)) $.ui.toast(message)
   await refresh($)
+  // A button or command that failed leaves the crossing to Auto again.
+  if (!job.auto && !busy(app)) recheck($, app, job.id, app.generation, MINUTE)
   return message
 }
 
@@ -718,13 +784,23 @@ async function sessionInfo($: EngineInterface) {
   catch (error) { debug($, 'status', error) }
 }
 
+// A background agent keeps the session busy after the main turn has ended. It survives a compaction.
+function mainStatus(app: Stopover, job: Job, status: SessionState['status'] | undefined) {
+  return status === 'busy' && job.auto && app.mainTurn === 'ended' ? 'idle' : status
+}
+
+async function runningAgents($: EngineInterface) {
+  try { return (await $.agent.list()).filter(a => a.status === 'running' || a.status === 'waiting') }
+  catch (error) { debug($, 'agents', error); return [] }
+}
+
 async function blocked($: EngineInterface, app: Stopover, job: Job, command = false, desktop = false) {
   const t = messages[app.language]
   if (job.kind === 'handoff' && await shellCount($, job.id)) return t.background
-  if (app.tools) return t.busy
+  if (app.tools.size) return t.busy
   if (!command) {
     const info = await sessionInfo($)
-    const status = info?.state?.status
+    const status = mainStatus(app, job, info?.state?.status)
     if (status !== 'idle' && !(status === undefined && (desktop || (!info && job.kind === 'manual')))) return t.busy
   }
   if ((await $.prompt.read()).text !== '') return t.draft
@@ -744,29 +820,67 @@ function autoCacheReady(app: Stopover, id: string, u: SessionUsage, now: number)
   return (app.answeredId === id || u.promptCache?.isWarm === true) && !coldCache(u, now)
 }
 
-async function scheduleAuto($: EngineInterface, app: Stopover, id: string, generation: number, turnId?: string, answered = true) {
+type TurnEnd = 'answer' | 'error' | 'aborted'
+
+// The guard outlives an evaluation that fails or never settles.
+async function scheduleAuto($: EngineInterface, app: Stopover, id: string, generation: number, turnId?: string, ended?: TurnEnd) {
+  if (generation !== app.generation) return
+  const settled = app.config.mode === 'auto' ? look($, app, id, generation, GUARD, turnId, ended) : () => {}
+  await evaluateAuto($, app, id, generation, turnId, ended)
+  settled()
+}
+
+// While the context is past the limit, every way out of here leaves a timer or waits for an event that calls it again.
+async function evaluateAuto($: EngineInterface, app: Stopover, id: string, generation: number, turnId?: string, ended?: TurnEnd) {
   const { u, engine, last, now, context } = await measure($, app, id)
   const count = u.context.tokens
   const limit = threshold(u, app.config, engine, last, context)
   let state = await getState($, id)
-  if (generation !== app.generation || count === undefined || busy(app) || state.awaitingContext) return
+  if (generation !== app.generation) return
+  if (busy(app)) {
+    // Other work reports its own result. A reminder write does not, so look again.
+    if (!activeAttempt(app)) recheck($, app, id, generation, 5000, turnId, ended)
+    return
+  }
+  // The next answer measures a compacted conversation.
+  if (state.awaitingContext) return
+  if (count === undefined) {
+    if (ended) recheck($, app, id, generation, 5 * MINUTE, turnId, ended)
+    return
+  }
+  if (count < limit) app.deferred = undefined
   if (state.auto && belowCrossing(state, count, limit, engine)) {
     state = await change($, id, s => ({ ...s, auto: null, cardInterruptedAt: undefined }))
   }
-  if (generation !== app.generation || busy(app) || app.config.mode !== 'auto') return
+  // The running turn schedules when it ends.
+  if (generation !== app.generation || busy(app) || app.config.mode !== 'auto' || app.mainTurn === 'running') return
   cancelAutoTimers(app)
-  if (!Number.isFinite(limit) || !autoCacheReady(app, id, u, now)) return
+  if (!Number.isFinite(limit)) return
   const idle = count < limit
-  if (idle ? count < idleMinimum(state, limit, engine) : !answered && state.auto?.nextAt == null) return
-  if (state.auto?.last && state.auto.nextAt === null) {
-    const crossedLimit = !idle && state.auto.last.startsWith('idle:')
-    if (state.auto.retryAtTokens === undefined || (!crossedLimit && count < state.auto.retryAtTokens)) return
+  if (idle && count < idleMinimum(state, limit, engine)) return
+  if (!autoCacheReady(app, id, u, now)) {
+    if (!idle) await waitForAnswer($, app, id, count)
+    return
+  }
+  if (waitsForAnswer(state.auto) && (!ended || ended === 'aborted') && (idle || !state.auto!.last!.startsWith('idle:'))) return
+  if (ended === 'aborted' && !idle && state.auto?.nextAt == null) {
+    // Claude Code refuses plugin requests after a Stop, so do not spend an attempt on it.
+    await rememberRetry($, app, { id, kind: 'auto-compact', trigger: 'limit' }, 'skipped:stopped')
+    await defer($, app, id, count, 'stopped')
+    return refresh($)
   }
   const job: Job = { id, generation, kind: 'manual', auto: { trigger: idle ? 'idle' : 'limit', turnId } }
   const key = idle ? 'idleTimer' : 'autoTimer'
-  function arm(delay: number, retries: number) {
+  function arm(delay: number) {
     const timer = $.clock.after(delay, async () => {
       const valid = () => app[key] === timer && generation === app.generation && app.config.mode === 'auto' && !busy(app)
+      // The wait goes on for as long as the cache is warm. Checking costs no request.
+      const later = async (tokensBefore: number | undefined, reason: string, wait = 5 * MINUTE, error?: unknown) => {
+        if (!valid()) return
+        if (!idle) await defer($, app, id, tokensBefore, reason, error)
+        if (valid()) arm(wait)
+      }
+      const settled = look($, app, id, generation, GUARD, turnId)
       try {
         if (!valid() || await $.session.id() !== id) return
         const engine = await refreshEngine($, app, id)
@@ -774,27 +888,37 @@ async function scheduleAuto($: EngineInterface, app: Stopover, id: string, gener
         const count = u.context.tokens
         const state = await getState($, id)
         const limit = threshold(u, app.config, engine, state.lastCompactAfter, state)
-        if (!valid() || count === undefined || state.awaitingContext) return
+        if (!valid() || state.awaitingContext) return
+        if (count === undefined) return await later(count, 'no-measurement')
         if (state.auto && belowCrossing(state, count, limit, engine)) {
           await change($, id, s => ({ ...s, auto: null, cardInterruptedAt: undefined }))
         }
         if (!Number.isFinite(limit)) return checkRoom($, app, id, u, engine, state)
-        if (engine?.engineAt !== undefined && limit > engine.engineAt) return
+        if (engine?.engineAt !== undefined && limit > engine.engineAt) {
+          // Claude Code acts first here, at the next request.
+          return idle ? undefined : await later(count, 'engine-first')
+        }
         if (idle !== (count < limit)) {
           if (valid()) await scheduleAuto($, app, id, generation, turnId)
           return
         }
         if (idle && count < idleMinimum(state, limit, engine)) return
         const reason = await blocked($, app, job)
-        if (!autoCacheReady(app, id, u, await $.clock.now()) || !valid()) return
-        if (reason) {
-          if (retries > 0) arm(5 * MINUTE, retries - 1)
-          return
-        }
+        if (!valid() || reason === messages[app.language].cancelled) return
+        if (!autoCacheReady(app, id, u, await $.clock.now())) return idle ? undefined : await waitForAnswer($, app, id, count)
+        if (!valid()) return
+        if (reason) return await later(count, reason === messages[app.language].draft ? 'draft' : 'busy')
+        if (app.engineCompactions.size) return await later(count, 'engine-compacting', MINUTE)
         app[key] = undefined
+        settled()
         await launch($, app, job)
-      } catch (error) { debug($, 'auto-compact', error) }
-      finally { if (app[key] === timer) app[key] = undefined }
+      } catch (error) {
+        debug($, 'auto-compact', error)
+        if (valid()) await later(undefined, 'error', 5 * MINUTE, error).catch(() => arm(5 * MINUTE))
+      } finally {
+        settled()
+        if (app[key] === timer) app[key] = undefined
+      }
     })
     app[key] = timer
   }
@@ -804,13 +928,84 @@ async function scheduleAuto($: EngineInterface, app: Stopover, id: string, gener
   const ttl = (u.promptCache?.ttl === '5m' ? 5 : 60) * MINUTE
   const lastResponse = (u.promptCache?.expiresAt ?? now + ttl) - ttl
   const idleWait = idle ? lastResponse + IDLE_NOTE_DELAY - now : 0
-  arm(Math.max(0, cooldown, idleWait, retry != null ? retry - now : idle ? 0 : 3000), 2)
+  // An API error often lasts longer than a moment.
+  const first = idle ? 0 : ended === 'error' ? MINUTE : 3000
+  arm(Math.max(0, cooldown, idleWait, retry != null ? retry - now : first))
+}
+
+// A cold cache makes the summary as expensive as the next turn. That turn warms it again.
+async function waitForAnswer($: EngineInterface, app: Stopover, id: string, count: number) {
+  await change($, id, s => s.auto?.nextAt == null ? s : { ...s, auto: { ...s.auto, nextAt: null } })
+  await defer($, app, id, count, 'cold-cache')
+}
+
+// The turn waits for this, so a slow host call must not hold it. The next step tries again.
+const IN_TURN_WAIT = 3000
+
+function stepEnded({ step, config, inTurn, engineCompactions }: Stopover) {
+  return !!step?.total && step.done >= step.total && config.mode === 'auto' && !inTurn && !engineCompactions.size
+}
+
+// Claude Code compacts between two steps of a running turn when the context is past its own limit. The turn, its tasks and its
+// agents go on. Lower that limit for this process only, for the moment between the last tool result and the next request.
+async function compactInTurn($: EngineInterface, app: Stopover, step: NonNullable<Stopover['step']>) {
+  if (busy(app)) return
+  step.total = undefined // Once for each step.
+  const { generation } = app
+  const id = await $.session.id()
+  const { u, now, engine, last, context } = await measure($, app, id)
+  const count = u.context.tokens
+  const limit = threshold(u, app.config, engine, last, context)
+  if (count === undefined || context.awaitingContext || !(count >= limit) ||
+      (engine?.engineAt !== undefined && limit > engine.engineAt)) return
+  const { auto } = context
+  // Only failures hold this back. Someone typing earlier does not matter while Claude works.
+  if (auto?.waits || (auto?.attempts && auto.nextAt !== null && now < auto.nextAt)) return
+  const reason = app.config.handoffCards ? 'turn-cards' : engine?.engineAt === undefined ? 'turn-engine-off'
+    : (await $.prompt.read()).text !== '' ? 'draft' : undefined
+  if (reason) return defer($, app, id, count, reason)
+  const attempt: Attempt = { id, kind: 'auto-compact', trigger: 'limit', tokensBefore: count, limit, attempt: await attemptId($) }
+  // A limit that could not be put back yet is not the person's own.
+  const previous = app.lowered ? app.lowered.previous : await $.env.get('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE')
+  if (generation !== app.generation || app.step !== step || busy(app)) return
+  const lowered = app.lowered = { previous }
+  const { deny } = await $.env.set('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', String(compactPercent(count, engine!.window)))
+  if (app.lowered !== lowered) {
+    // The turn went on without waiting and the limit is no longer ours.
+    await $.env.set('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', previous)
+    return
+  }
+  if (deny !== undefined) {
+    app.lowered = undefined
+    return defer($, app, id, count, 'turn-denied', deny)
+  }
+  app.inTurn = attempt
+  app.deferred = undefined
+  attempt.started = audit($, app, attempt, 'started').then(() => undefined)
+}
+
+async function restoreLimit($: EngineInterface, app: Stopover) {
+  const { lowered } = app
+  if (!lowered) return
+  try {
+    await $.env.set('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', lowered.previous)
+    if (app.lowered === lowered) app.lowered = undefined
+  } catch (error) { compactDebug($, 'restore limit', error) } // The next step tries again.
+}
+
+async function failInTurn($: EngineInterface, app: Stopover, attempt: Attempt, result: string, error?: unknown) {
+  try {
+    if (error !== undefined) attempt.error = errorSummary(error)
+    await attempt.started
+    await audit($, app, attempt, result)
+    await rememberRetry($, app, attempt, result)
+  } catch (error) { compactDebug($, 'in-turn result', error) }
 }
 
 async function manual($: EngineInterface, app: Stopover, kind: Job['kind'], focus?: string, button = false) {
   const t = messages[app.language]
   if (!app.config.handoffCards && kind !== 'manual') return t.cardsDisabled
-  if (app.engineCompactions || busy(app)) return t.busy
+  if (app.engineCompactions.size || busy(app)) return t.busy
   await cancel($, app, 'skipped:replaced')
   const generation = app.generation
   const id = await $.session.id()
@@ -824,14 +1019,26 @@ async function rememberVerified($: EngineInterface, card: Card, key: string) {
   card.keys = orderedKeys(card.id, state)
 }
 
+// A host call that never settles would otherwise hold Auto for the rest of the session.
+function watch($: EngineInterface, app: Stopover, job: Job, attempt: Attempt, delay: number) {
+  attempt.watch = $.clock.after(delay, async () => {
+    if (activeAttempt(app) !== attempt) return
+    // A note turn may run for long. It reports its own end.
+    if (app.card?.turnId) return watch($, app, job, attempt, 15 * MINUTE)
+    if (app.preparing !== attempt && delay < 15 * MINUTE) return watch($, app, job, attempt, 15 * MINUTE)
+    await stop($, app, job, 'failed:timeout', messages[app.language].failed, 'No answer from Claude Code')
+  })
+}
+
 async function launch($: EngineInterface, app: Stopover, job: Job, consent?: string) {
   const t = messages[app.language]
-  if (job.generation !== app.generation || app.engineCompactions || busy(app)) return t.cancelled
+  if (job.generation !== app.generation || app.engineCompactions.size || busy(app)) return t.cancelled
   const { id, kind, focus } = job
   // Only a button press or a typed command supplies consent.
   const automatic = consent === undefined ? job.auto : undefined
   const attempt: Attempt = { id, kind: automatic ? 'auto-compact' : kind, trigger: automatic?.trigger }
   app.preparing = attempt
+  if (app.config.mode === 'auto') watch($, app, job, attempt, 2 * MINUTE)
   try {
     const { u, now: requestedAt, engine, last, context } = await measure($, app, id)
     if (app.preparing !== attempt) return t.cancelled
@@ -839,8 +1046,11 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     attempt.limit = threshold(u, app.config, engine, last, context)
     if (automatic && (context.awaitingContext || !autoCacheReady(app, id, u, requestedAt) || !Number.isFinite(attempt.limit))) {
       app.preparing = undefined
+      attempt.watch?.cancel()
+      await scheduleAuto($, app, id, app.generation, automatic.turnId)
       return t.cancelled
     }
+    app.deferred = undefined
     attempt.started = audit($, app, attempt, 'started').then(() => undefined)
     await attempt.started
     if (!/^[\w-]+$/.test(id)) throw Error('Session ID')
@@ -858,7 +1068,7 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     if (reason) return stop($, app, job, 'skipped:blocked', reason)
     if (kind === 'manual') attempt.capture = await backup($, app, attempt)
     if (app.preparing !== attempt) return t.cancelled
-    if (app.engineCompactions) {
+    if (app.engineCompactions.size) {
       // Release this job without interrupting the engine.
       app.preparing = undefined
       await releaseLease($, attempt)
@@ -873,7 +1083,8 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     const card: Card = { ...job, attempt, path, before: '', beforeKeys: new Set(), instruction, text,
       keys: orderedKeys(id, state), observed: [], others: new Set(),
       inline: false, relay: false, injected: false }
-    if (app.preparing !== attempt || app.reminderReady) return t.cancelled
+    if (app.preparing !== attempt) return t.cancelled
+    if (app.reminderReady) return stop($, app, job, 'skipped:blocked', t.busy)
     app.preparing = undefined
     app.card = card
     if (!app.config.handoffCards) {
@@ -919,7 +1130,7 @@ async function launch($: EngineInterface, app: Stopover, job: Job, consent?: str
     return await submitCard($, app, card, consent)
   } catch (error) {
     debug($, 'launch', error)
-    return stop($, app, job, 'failed:preparation', t.failed)
+    return stop($, app, job, 'failed:preparation', t.failed, error)
   }
 }
 
@@ -950,6 +1161,7 @@ async function prepareNote($: EngineInterface, app: Stopover, card: Card) {
 
 async function submitCard($: EngineInterface, app: Stopover, card: Card, consent?: string) {
   const t = messages[app.language]
+  let problem: unknown
   try {
     const reason = await blocked($, app, card, consent?.startsWith('/'))
     if (reason || app.card !== card) return stop($, app, card, 'skipped:blocked', reason ?? t.cancelled)
@@ -974,8 +1186,8 @@ async function submitCard($: EngineInterface, app: Stopover, card: Card, consent
       const latest = await $.session.usage()
       if (!autoCacheReady(app, card.id, latest, await $.clock.now())) return stop($, app, card, 'skipped:cold-cache', t.cancelled)
     }
-    const problem = await leaseProblem($, app, card.attempt)
-    if (problem) return stopLease($, app, card, problem)
+    const lost = await leaseProblem($, app, card.attempt)
+    if (lost) return stopLease($, app, card, lost)
     // The host can compact after accepting the prompt but before submit resolves.
     if (card.cancelled || app.card !== card) return t.cancelled
     card.submitted = true
@@ -988,6 +1200,7 @@ async function submitCard($: EngineInterface, app: Stopover, card: Card, consent
       }
       return t.queued
     }
+    problem = result.drop
   } catch (error) {
     card.submitted = false
     if (consent && String(error).includes('it would wait on the turn this hook is holding')) {
@@ -995,8 +1208,9 @@ async function submitCard($: EngineInterface, app: Stopover, card: Card, consent
       return t.queued
     }
     debug($, 'submit', error)
+    problem = error
   }
-  return stop($, app, card, 'failed:card-submit', t.submitFailed)
+  return stop($, app, card, 'failed:card-submit', t.submitFailed, problem)
 }
 
 async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?: string,
@@ -1050,6 +1264,7 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
       await audit($, app, attempt, tier === 'verified' ? 'saved:note' : 'saved:unchanged')
       $.ui.toast(tier === 'verified' ? t.saved : t.unchanged)
       await refresh($)
+      recheck($, app, id, app.generation, MINUTE, card.turnId)
       return
     }
     if (kind === 'handoff' && (!section || tier !== 'verified' || problem)) {
@@ -1066,7 +1281,7 @@ async function afterCard($: EngineInterface, app: Stopover, card: Card, heading?
       attempt.card = 'snapshot'
       return readyCard($, app, card, '')
     }
-    await stop($, app, card, 'failed:note', t.noteError(t.unreadable))
+    await stop($, app, card, 'failed:note', t.noteError(t.unreadable), error)
   }
 }
 
@@ -1200,19 +1415,18 @@ async function bindHandoff($: EngineInterface, app: Stopover, source: unknown, i
 
 async function skipNoBackup($: EngineInterface, app: Stopover, card: Card) {
   if (!card.auto) return
-  const { trigger } = card.auto
-  const count = (await measuredUsage($))?.context.tokens
+  await warnNoBackup($, app, card.id)
   if (activeAttempt(app) !== card.attempt) return
+  await stop($, app, card, 'skipped:no-backup', messages[app.language].noBackup)
+}
+
+async function warnNoBackup($: EngineInterface, app: Stopover, id: string) {
   let notify = false
-  await change($, card.id, s => {
+  await change($, id, s => {
     notify = !s.auto?.noBackupNotified
-    return { ...s, auto: { attempts: 0, nextAt: null, last: trigger + ':skipped:no-backup',
-      noBackupNotified: true, retryAtTokens: count === undefined ? undefined : count + 10000 } }
+    return { ...s, auto: { attempts: 0, nextAt: null, last: null, ...s.auto, noBackupNotified: true } }
   })
-  if (activeAttempt(app) !== card.attempt) return
-  const message = messages[app.language].noBackup
-  if (notify) $.ui.toast(message)
-  await stop($, app, card, 'skipped:no-backup', message)
+  if (notify) $.ui.toast(messages[app.language].noBackup)
 }
 
 async function validPointer($: EngineInterface, id: string, capture: Capture) {
@@ -1247,8 +1461,11 @@ async function compactInstructions($: EngineInterface, app: Stopover, req: Compa
   }
   const problem = await leaseProblem($, app, card.attempt)
   if (problem) return void await stopLease($, app, card, problem)
-  if (!app.config.handoffCards) return card.focus ?? ''
-  return instructions(card.focus, req.block, req.capture, card.attempt.card === 'previous', card.path)
+  const agents = card.auto ? agentNote(await runningAgents($)) : ''
+  if (app.pendingCompact !== req) return
+  const text = app.config.handoffCards
+    ? instructions(card.focus, req.block, req.capture, card.attempt.card === 'previous', card.path) : card.focus ?? ''
+  return [text, agents].filter(Boolean).join('\n\n')
 }
 
 async function measuredUsage($: EngineInterface) {
@@ -1330,11 +1547,19 @@ function compactReminder(capture: Capture, note: string, language: Language) {
 }
 
 // Serialize only the reminder writes. A prompt never has to wait for the audit log.
-async function saveReminder(app: Stopover, save: () => Promise<void>) {
+async function saveReminder($: EngineInterface, app: Stopover, save: () => Promise<void>) {
   const ready = app.reminderReady ? app.reminderReady.then(save, save) : save()
   app.reminderReady = ready
+  const release = () => { if (app.reminderReady === ready) app.reminderReady = undefined }
+  // A write that never settles must not keep every later job out.
+  let timer: Timer | undefined
+  try { timer = $.clock.after(30_000, release) }
+  catch (error) { compactDebug($, 'reminder timer', error) }
   try { await ready }
-  finally { if (app.reminderReady === ready) app.reminderReady = undefined }
+  finally {
+    timer?.cancel()
+    release()
+  }
 }
 
 function withoutReminder(stored: string | null, text: string) {
@@ -1389,7 +1614,7 @@ async function takeReminder($: EngineInterface, app: Stopover, id: string, deliv
       delivery.text = [earlier, delivery.text].filter(Boolean).join('\n')
       const entry = { id, text: earlier }
       app.unclearedReminders.add(entry)
-      const clearing = saveReminder(app, async () => {
+      const clearing = saveReminder($, app, async () => {
         await change($, id, s => ({ ...s, reminder: withoutReminder(s.reminder, earlier) }))
         app.unclearedReminders.delete(entry)
       }).catch(error => compactDebug($, 'clear reminder', error))
@@ -1408,13 +1633,13 @@ async function finish($: EngineInterface, app: Stopover, req: CompactRequest, re
   const t = messages[app.language]
   if (result.skip !== undefined) {
     req.running = false
-    await stop($, app, card, 'skipped:compact', t.skipped(result.skip))
+    await stop($, app, card, 'skipped:compact', t.skipped(result.skip), result.skip)
     return
   }
   req.running = true
   const entry = { id: card.id, text: compactReminder(req.capture, card.path, app.language) }
   app.pendingReminders.add(entry)
-  await saveReminder(app, async () => {
+  await saveReminder($, app, async () => {
     if (!await current($, app, card.id, card.generation) || app.pendingCompact !== req) return
     const attempt = card.attempt.attempt ??= await attemptId($)
     app.dismissed = undefined
@@ -1488,7 +1713,7 @@ async function compact($: EngineInterface, app: Stopover, req: CompactRequest, r
       if (app.pendingCompact !== req) return
       if (req.cancelled) return void await cancel($, app, req.cancelled)
       debug($, 'compact request', error)
-      const status = (await sessionInfo($))?.state?.status
+      const status = mainStatus(app, card, (await sessionInfo($))?.state?.status)
       if (app.pendingCompact !== req) return
       if (desktopFallback(status, error)) {
         await enqueue($, app, req, status === undefined)
@@ -1506,7 +1731,7 @@ async function compact($: EngineInterface, app: Stopover, req: CompactRequest, r
     await finish($, app, req, result)
   } catch (error) {
     debug($, 'compact', error)
-    if (app.pendingCompact === req) await stop($, app, card, 'failed:compact', t.failed)
+    if (app.pendingCompact === req) await stop($, app, card, 'failed:compact', t.failed, error)
   }
 }
 
@@ -1529,8 +1754,9 @@ async function enqueue($: EngineInterface, app: Stopover, req: CompactRequest, d
       const reason = await blocked($, app, card, false, desktop)
       if (reason) await stop($, app, card, 'skipped:blocked', reason)
       else if (app.queued?.mark === mark) await $.command.run({ command: 'compact', args: mark })
-    } catch {
-      if (app.queued?.mark === mark) await stop($, app, card, 'failed:command', messages[app.language].failed)
+    } catch (error) {
+      debug($, 'compact command', error)
+      if (app.queued?.mark === mark) await stop($, app, card, 'failed:command', messages[app.language].failed, error)
     }
   })
 }
@@ -1557,7 +1783,7 @@ async function queuedCompact($: EngineInterface, app: Stopover, mark: string, ru
     return result
   } catch (error) {
     debug($, 'command', error)
-    if (app.pendingCompact === req) await stop($, app, req.card, 'failed:command', t.failed)
+    if (app.pendingCompact === req) await stop($, app, req.card, 'failed:command', t.failed, error)
     return skip
   }
 }
@@ -1571,20 +1797,21 @@ async function alreadyCompacted($: EngineInterface, app: Stopover, result = 'sav
 }
 
 async function official($: EngineInterface, app: Stopover, sessionGeneration: number, result: SessionCompacted,
-    event: Attempt, capture: Capture, auto: boolean, note: string) {
+    event: Attempt, capture: Capture, auto: boolean, note: string, own?: Attempt) {
   const { id } = event
   void (async () => {
     if (event.backup === 'messages') await audit($, app, event, 'snapshot:fallback')
     else if (event.backup === 'pointer') await audit($, app, event, 'snapshot:pointer')
     else if (event.backup === 'none' && capture.transcript) await audit($, app, event, 'snapshot:none')
-    await audit($, app, event, 'compacted', result)
+    await own?.started
+    await audit($, app, own ? { ...own, backup: event.backup } : event, own ? 'compacted:in-turn' : 'compacted', result)
   })().catch(error => compactDebug($, 'compact log', error))
   const sameSession = async () => await $.session.id() === id && sessionGeneration === app.sessionGeneration
   // Keep the source session's reminder in memory until its transcript accepts it.
   const entry = { id, text: compactReminder(capture, note, app.language) }
   app.pendingReminders.add(entry)
   const limits = result.tokensAfter === undefined && app.engine?.id === id ? app.engine.limits : undefined
-  void saveReminder(app, async () => {
+  void saveReminder($, app, async () => {
     const previousLimits = limits ? await limits : undefined
     if (!await sameSession()) return
     app.contextStep = app.measuredTurn = undefined
@@ -1611,7 +1838,8 @@ async function official($: EngineInterface, app: Stopover, sessionGeneration: nu
     else await cancel($, app, 'skipped:engine-compacted')
   }
   if (sessionGeneration !== app.sessionGeneration) return
-  if (!quiet) $.ui.toast(messages[app.language].autoCompacted(!!capture.path && !capture.pointerBytes))
+  if (own) $.ui.toast(messages[app.language].snapshotDone(await shown($, capture.path)))
+  else if (!quiet) $.ui.toast(messages[app.language].autoCompacted(!!capture.path && !capture.pointerBytes))
   const now = await $.clock.now()
   if (await sameSession()) await refreshEngine($, app, id, now)
 }
@@ -1677,9 +1905,11 @@ async function init($: EngineInterface, app: Stopover, drawing: boolean) {
     if (drawing) $.clock.after(0, check)
     else await check()
   }
-  if (app.config.mode === 'auto' && (await sessionInfo($))?.state?.status === 'idle') {
+  if (app.config.mode === 'auto') {
     const generation = app.generation
-    if (drawing) $.clock.after(0, () => scheduleAuto($, app, id, generation))
+    // Loaded during a turn or beside a background agent: look again if no turn end comes first.
+    if ((await sessionInfo($))?.state?.status !== 'idle') recheck($, app, id, generation, 5 * MINUTE)
+    else if (drawing) recheck($, app, id, generation, 0)
     else await scheduleAuto($, app, id, generation)
   }
   if ((await getLive($, id)).notice) {
@@ -1704,7 +1934,9 @@ async function cardsNotice($: EngineInterface, app: Stopover) {
 
 async function reset($: EngineInterface, app: Stopover, keepHandoff = false) {
   app.sessionGeneration++
+  if (app.lowered) await restoreLimit($, app)
   await cancel($, app, 'skipped:session-changed', keepHandoff)
+  app.inTurn = app.step = app.mainTurn = app.deferred = undefined
   app.ready = undefined
   app.answeredId = undefined
   app.dismissed = undefined
@@ -1717,11 +1949,14 @@ async function reset($: EngineInterface, app: Stopover, keepHandoff = false) {
   app.freshCard = undefined
 }
 
-async function dismiss($: EngineInterface, app: Stopover) {
+async function dismiss($: EngineInterface, app: Stopover, pressed = false) {
   const generation = app.sessionGeneration
   const { u, engine, last, context } = await measure($, app, await $.session.id())
   if (generation !== app.sessionGeneration) return
-  app.dismissed = !!meter(u, app.config, app.language, engine, last, context).row
+  // A message hides the ordinary row. Only Hide can remove a warning that Auto has stopped.
+  const alert = autoAlert(app.config, context, app.language)
+  if (alert && !pressed) return
+  app.dismissed = !!(alert ?? meter(u, app.config, app.language, engine, last, context).row)
   await refresh($)
 }
 
@@ -1756,8 +1991,9 @@ async function saveSetting($: EngineInterface, app: Stopover, id: string, value:
       app.config.mode = result.value
       if (result.value === 'manual') cancelAutoTimers(app)
     }
-    if (app.config.mode === 'auto' && (await sessionInfo($))?.state?.status === 'idle') {
-      await scheduleAuto($, app, id, app.generation, app.freshCard?.turnId)
+    if (app.config.mode === 'auto') {
+      if ((await sessionInfo($))?.state?.status === 'idle') await scheduleAuto($, app, id, app.generation, app.freshCard?.turnId)
+      else recheck($, app, id, app.generation, MINUTE)
     }
     await showNotice($, id)
     await refresh($)
@@ -1942,7 +2178,10 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     if (e.agentId !== undefined && e.tool !== 'Write') return next(e)
-    app.tools++
+    // Only the main turn's own tools hold a compaction back.
+    const call = {}
+    const { step } = app
+    if (e.agentId === undefined) app.tools.add(call)
     try {
       if (!app.config.handoffCards) return await next(e)
       let pre: string | undefined
@@ -2006,7 +2245,12 @@ export const register: Register = (on, options) => {
           catch (error) { debug($, 'note after tool', error) }
         }
       }
-    } finally { app.tools-- }
+    } finally {
+      if (app.tools.delete(call) && step && step === app.step) {
+        step.done++
+        if (stepEnded(app)) await within($, compactInTurn($, app, step), IN_TURN_WAIT, 'in-turn compaction')
+      }
+    }
   })
 
   // Stop's list is optional. Count calls by tool use when Bash returns no task id.
@@ -2095,7 +2339,7 @@ export const register: Register = (on, options) => {
         app.pendingReminders.add(entry)
         // An active sweep may already have read the index while this prompt held the note.
         for (const ref of reminderPaths(note)) app.sweeping?.add(ref)
-        void saveReminder(app, async () => {
+        void saveReminder($, app, async () => {
           if (await $.session.id() !== entry.id || sessionGeneration !== app.sessionGeneration) return
           await persistReminder($, app, entry, s => sessionGeneration === app.sessionGeneration ? s : undefined, true)
         })
@@ -2106,11 +2350,19 @@ export const register: Register = (on, options) => {
 
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
+      app.mainTurn = 'running'
       app.interrupted = undefined
       app.freshCard = undefined
+      // Nothing from an earlier turn can still run on the main conversation.
+      app.tools.clear()
+      app.engineCompactions.clear()
+      if (app.lowered) await restoreLimit($, app)
       if (app.card && !app.card.turnId && e.text.includes(app.card.text)) {
         app.card.turnId = e.turnId
         app.card.attempt.turnStarted = true
+      } else if (!activeAttempt(app) && e.text.startsWith('<task-notification')) {
+        // An agent's report is not the person at work, so it must not put the next attempt off.
+        cancelAutoTimers(app)
       } else await cancel($, app, 'skipped:user-turn')
       app.turn = { turnId: e.turnId }
     }
@@ -2119,6 +2371,16 @@ export const register: Register = (on, options) => {
 
   on('turn.step', async function* ($, e, next) {
     if (e.agentId !== undefined) return yield* next(e)
+    app.engineCompactions.clear()
+    if (app.lowered) await restoreLimit($, app)
+    if (app.inTurn && !next.signal.aborted) {
+      // Claude Code went on without compacting.
+      const attempt = app.inTurn
+      app.inTurn = undefined
+      await failInTurn($, app, attempt, 'skipped:engine-declined')
+    }
+    const step: NonNullable<Stopover['step']> = { turnId: e.turnId, done: 0 }
+    app.step = step
     const generation = app.generation
     const id = await $.session.id().catch(() => undefined)
     if (!id) return yield* next(e)
@@ -2142,26 +2404,41 @@ export const register: Register = (on, options) => {
     const pending = app.contextStep
     app.contextStep = { turnId: e.turnId, input, model: usage.model,
       calls: (pending?.turnId === e.turnId ? pending.calls : 0) + 1 }
-    try { await sample() } catch (error) { debug($, 'turn.step context', error) }
+    try {
+      await sample()
+      // Tools can finish before the response does.
+      step.total = result.toolUses.length
+      if (stepEnded(app)) await within($, compactInTurn($, app, step), IN_TURN_WAIT, 'in-turn compaction')
+    } catch (error) { debug($, 'turn.step context', error) }
     return result
   })
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId !== undefined) return next(e)
     cancelAutoTimers(app)
+    app.mainTurn = 'ended'
+    app.step = undefined
+    app.tools.clear()
+    const ended: TurnEnd = e.isAborted || e.reason === 'aborted' ? 'aborted' : e.reason === 'answer' ? 'answer' : 'error'
+    const interrupted = app.inTurn
+    app.inTurn = undefined
+    let settled = () => {}
     try {
+      const id = await $.session.id()
+      if (app.config.mode === 'auto') settled = look($, app, id, app.generation, GUARD, e.turnId, ended)
+      if (app.lowered) await restoreLimit($, app)
+      if (interrupted) await failInTurn($, app, interrupted, ended === 'aborted' ? 'skipped:stopped' : 'skipped:interrupted')
       if (app.pendingReminders.size && app.reminderReady) await within($, app.reminderReady, 1000)
       const generation = app.generation
-      const id = await $.session.id()
       const card = app.card
-      const answered = e.reason === 'answer' && !e.isAborted
+      const answered = ended === 'answer'
       const pending = app.contextStep?.turnId === e.turnId ? app.contextStep : undefined
       if (answered || e.usage || pending) {
         const attempt = (await getState($, id)).pendingContext
         const u = await measuredUsage($)
         if (!await current($, app, id, generation)) return next(e)
-        if (u) await observeContext($, app, id, u, attempt, e.usage?.model ?? pending?.model,
-          pending?.calls ?? (app.measuredTurn === e.turnId ? 0 : 1))
+        if (u) await within($, observeContext($, app, id, u, attempt, e.usage?.model ?? pending?.model,
+          pending?.calls ?? (app.measuredTurn === e.turnId ? 0 : 1)), BACKUP_WAIT, 'context')
       }
       if (!await current($, app, id, generation)) return next(e)
       app.contextStep = undefined
@@ -2171,7 +2448,7 @@ export const register: Register = (on, options) => {
       if (app.turn?.turnId === e.turnId) app.turn = undefined
       if (app.interrupted === e.turnId) {
         app.interrupted = undefined
-        if ((await getState($, id)).auto?.nextAt != null) await scheduleAuto($, app, id, generation)
+        await scheduleAuto($, app, id, generation, undefined, ended)
       } else if (card) {
         if (e.isAborted || e.reason === 'aborted' || card.turnId !== e.turnId) {
           await stop($, app, card, 'skipped:interrupted', messages[app.language].cancelled)
@@ -2179,22 +2456,44 @@ export const register: Register = (on, options) => {
           const heading = cardHeading(e.answer, card.kind === 'handoff' ? HANDOFF_READY : CARD_READY)
           $.clock.after(0, () => afterCard($, app, card, heading, answered ? undefined : 'incomplete'))
         }
-      } else if (!busy(app)) {
+      } else if (busy(app)) {
+        // Only a reminder write is under way. It reports no result, so nothing else would look again.
+        if (!activeAttempt(app)) recheck($, app, id, generation, 5000, e.turnId, ended)
+      } else {
         const state = await change($, id, s => ({ ...s, afterCompact: s.afterCompact && !answered && !e.usage }))
-        if (app.config.mode === 'auto' || state.auto) await scheduleAuto($, app, id, generation, e.turnId, answered)
+        if (app.config.mode === 'auto' || state.auto) await scheduleAuto($, app, id, generation, e.turnId, ended)
         else if (app.config.autoThreshold && !state.noRoomWarned) await measure($, app, id)
       }
-    } catch (error) { debug($, 'turn', error) }
+    } catch (error) {
+      debug($, 'turn', error)
+      const id = await $.session.id().catch(() => undefined)
+      if (id && !busy(app)) recheck($, app, id, app.generation, MINUTE, e.turnId, ended)
+    }
+    settled()
+    return next(e)
+  })
+  on('session.state', async ($, e, next) => {
+    // Something other than the main turn kept the session busy. Do not wait for the next look.
+    if (e.status === 'idle' && app.deferred === 'busy' && app.autoTimer && app.mainTurn !== 'running') {
+      const id = await $.session.id().catch(() => undefined)
+      if (id && app.autoTimer) recheck($, app, id, app.generation, 0)
+    }
     return next(e)
   })
 
   on('session.compact', async ($, e, next) => {
+    // The lowered limit is meant for the main conversation. An agent keeps its context until it reaches its own.
+    if (e.agentId !== undefined && e.trigger === 'auto' && app.lowered) return { skip: 'Stopover: main conversation first' }
     if (e.agentId !== undefined || e.trigger === 'precompute') return next(e)
     if (e.trigger === 'manual' && e.instructions && /^stopover-\d+-\d+$/.test(e.instructions)) {
       return queuedCompact($, app, e.instructions, instructions => next({ ...e, instructions }))
     }
     if (e.trigger === 'plugin' && app.pendingCompact?.running &&
         (next.origin.plugin === 'stopover' || next.origin.plugin.startsWith('stopover@'))) return next(e)
+    const own = app.inTurn
+    app.inTurn = undefined
+    // Claude Code has decided. Its limit must not reach an agent or a program that starts meanwhile.
+    if (app.lowered) await restoreLimit($, app)
     const sessionGeneration = app.sessionGeneration
     const pending = app.pendingCompact
     if (pending) {
@@ -2207,7 +2506,11 @@ export const register: Register = (on, options) => {
       }
     }
     let completed = false
-    app.engineCompactions++
+    const running = {}
+    app.engineCompactions.add(running)
+    let expiry: Timer | undefined
+    try { expiry = $.clock.after(15 * MINUTE, () => { app.engineCompactions.delete(running) }) }
+    catch (error) { compactDebug($, 'compact timer', error) }
     try {
       const note = app.notePath ?? ''
       const empty: Backup = { transcript: '', path: '', text: '', backup: 'none' }
@@ -2218,7 +2521,7 @@ export const register: Register = (on, options) => {
         if (sessionGeneration !== app.sessionGeneration) return empty
         event.id = id
         // Event backups must also work when the host clock is unavailable.
-        event.attempt = 'event-' + Math.random().toString(36).slice(2)
+        event.attempt = own?.attempt ?? 'event-' + Math.random().toString(36).slice(2)
         if (event.forwarded) return supplied?.save() ?? empty
         return backup($, app, event, false, supplied)
       })().catch(error => {
@@ -2242,19 +2545,45 @@ export const register: Register = (on, options) => {
           return empty
         })
       }
-      const result = await next(e)
+      let request: SessionCompactInput = e
+      if (own) {
+        capture ??= await within($, saving)
+        // Auto never compacts without a backup. Claude Code still does at its own limit.
+        if (!capture?.path) {
+          await warnNoBackup($, app, own.id).catch(error => compactDebug($, 'no backup', error))
+          await failInTurn($, app, own, 'skipped:no-backup')
+          return { skip: messages[app.language].noBackup }
+        }
+        const agents = agentNote(await runningAgents($))
+        if (agents) request = { ...e, instructions: [e.instructions, agents].filter(Boolean).join('\n\n') }
+      }
+      let result: SessionCompactResult
+      try { result = await next(request) }
+      catch (error) {
+        // A Stop also cancels what this hook writes. The end of the turn records the attempt instead.
+        if (own && next.signal.aborted) app.inTurn = own
+        else if (own) await failInTurn($, app, own, 'failed:compact', error)
+        throw error
+      }
+      if (own && result.skip !== undefined) await failInTurn($, app, own, 'skipped:compact', result.skip)
       if (result.skip === undefined) {
         completed = true
         if (capture === undefined) capture = await within($, saving)
         if (event.id) {
           const outcome: Attempt = { ...event, backup: capture?.backup ?? 'none' }
-          void official($, app, sessionGeneration, result, outcome, capture ?? empty, e.trigger === 'auto', note)
+          void official($, app, sessionGeneration, result, outcome, capture ?? empty, e.trigger === 'auto', note, own)
             .catch(error => compactDebug($, 'official', error))
         }
       }
       return result
     } finally {
-      app.engineCompactions--
+      expiry?.cancel()
+      app.engineCompactions.delete(running)
+      // Auto stood aside for this compaction. Nothing else brings it back if it did not happen.
+      if (!completed && !own && app.mainTurn !== 'running' && !busy(app)) {
+        const id = await $.session.id().catch(() => undefined)
+        if (id) recheck($, app, id, app.generation, MINUTE)
+      }
       // A veto or a failed external request leaves the original retry due.
       if (pending) pending.externalCompacts--
       const retry = pending?.retry
@@ -2280,7 +2609,7 @@ export const register: Register = (on, options) => {
     if (e.command === 'stopover-note') return { text: await manual($, app, 'note') }
     const { u, engine, last, context } = await measure($, app, await $.session.id())
     const m = meter(u, app.config, app.language, engine, last, context)
-    const text = [m.text, t.modeLabel + ' ' + t.modes[app.config.mode],
+    const text = [m.text, autoAlert(app.config, context, app.language), t.modeLabel + ' ' + t.modes[app.config.mode],
       app.config.handoffCards && t.file + ' ' + await shown($, await handoffFile($, app)),
       app.config.handoffCards && app.config.invalidHandoffFile && t.invalidHandoffFile,
       t.history, ...await history($, app.language)].filter(Boolean).join(' · ').replace(/[\r\n]+/g, ' ')
@@ -2301,8 +2630,9 @@ export const register: Register = (on, options) => {
     const { u, now, engine, last, context } = await measure($, app, id, true)
     const m = meter(u, app.config, app.language, engine, last, context)
     const t = messages[app.language]
+    const alert = autoAlert(app.config, context, app.language)
     if (!m.row) {
-      app.dismissed = undefined
+      if (!alert) app.dismissed = undefined
       // Raising the limit can end a crossing without another answer. Draws cannot write state.
       if (state.auto && u.context.tokens !== undefined && belowCrossing(state, u.context.tokens, threshold(u, app.config, engine, last, context), engine)) {
         const generation = app.generation
@@ -2312,7 +2642,7 @@ export const register: Register = (on, options) => {
       }
     }
     if (busy(app)) return next(e)
-    const plain = !!app.dismissed || !m.row
+    const plain = !!app.dismissed || !(m.row || alert)
     const { panel } = await getLive($, id)
     if (plain && app.config.meter !== 'always' && (!panel || app.dismissed)) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
@@ -2335,7 +2665,7 @@ export const register: Register = (on, options) => {
         } else if (typeof action === 'number' || action === 'manual' || action === 'auto') {
           await saveSetting($, app, id, action, threshold(u, app.config, engine, last, context))
         } else if (action === 'dismiss') {
-          await dismiss($, app)
+          await dismiss($, app, true)
         } else if (!e.props.isWorking) await manual($, app, action === 'compact' ? 'manual' : action, '', true)
       } catch (error) {
         debug($, 'band', error)
@@ -2353,7 +2683,7 @@ export const register: Register = (on, options) => {
       <Box flexDirection="row" flexWrap="nowrap" alignItems="center" gap={1}>
         {label(t.contextLabel)}
         <Box flexGrow={1} flexShrink={1} minWidth={0}>
-          <Text wrap="truncate-end" dimColor={plain}>{m.value}</Text>
+          <Text wrap="truncate-end" dimColor={plain} color={alert && !plain ? 'warning' : undefined}>{alert ? alert + ' · ' + m.value : m.value}</Text>
         </Box>
         <Box flexDirection="row" flexWrap="nowrap" flexShrink={0} gap={1}>
           {!plain && !e.props.isWorking ? <Button key="compact" label={t.compact} variant="secondary" onPress={() => choose('compact')} /> : null}

@@ -1,4 +1,4 @@
-# Stopover 2.0.2 design
+# Stopover 2.0.3 design
 
 The default path saves a local Markdown snapshot at the start of compaction. Claude Code or the user chooses when to compact. After success, the first human prompt carries a short reminder with the available backup and transcript paths.
 
@@ -8,7 +8,7 @@ Upgrade from 1.x by setting `handoffCards: true` to restore the note workflow. W
 
 ## Principles
 
-1. Pass engine compactions through unchanged. For a `session.compact` event with an `auto` or `precompute` trigger, or a `manual` trigger without a Stopover marker, call `next(e)` with the original event. Adding instructions to these compactions makes the engine discard its precomputed summary ("ready summary no longer fits").
+1. Pass engine compactions through unchanged. For a `session.compact` event with an `auto` or `precompute` trigger, or a `manual` trigger without a Stopover marker, call `next(e)` with the original event. Adding instructions to these compactions makes the engine discard its precomputed summary ("ready summary no longer fits"). The one exception is an `auto` event that Stopover itself asked for during a turn, described under Automatic notes and compaction.
 2. Stopover hands off a session only after a card is verified on disk. Only the opt-in card workflow sends a snapshot and any verified card to the summarizer.
 3. Stopover uses the current Claude Code session and makes no network requests of its own.
 4. Each Stopover message visible in the chat is a single line in the user's language. The model receives detailed instructions as hidden context.
@@ -46,7 +46,7 @@ Claude Code can skip a plugin's own hooks on re-entry. Stopover depends on `stop
 
 ### 1. Banner (AbovePrompt)
 
-At or above the effective threshold the row shows `Context 312K / 250K · past the alert limit` or `Bağlam 312K / 250K · uyarı sınırı geçildi`. While idle it offers Compact & continue. Cards enable Start fresh. Hide dismisses the row until the next threshold crossing. Sending a regular message also dismisses it. With `meter` set to `always`, a plain row and Settings remain visible below the threshold or after dismissal. The row stays hidden immediately after compaction.
+At or above the effective threshold the row shows `Context 312K / 250K · past the alert limit` or `Bağlam 312K / 250K · uyarı sınırı geçildi`. While idle it offers Compact & continue. Cards enable Start fresh. Hide dismisses the row until the next threshold crossing. Sending a regular message also dismisses it. From the third failure of a crossing, and after a Stop, the row starts with a warning that names the next attempt. It uses the warning color, stays through regular messages and yields only to Hide. Hide lasts until the warning has cleared and returns. With `meter` set to `always`, a plain row and Settings remain visible below the threshold or after dismissal. The row stays hidden immediately after compaction.
 
 Settings toggles the panel for this session. Each available row after the main row shows the next item.
 
@@ -62,22 +62,48 @@ Paths under `~/.claude` move with an absolute `CLAUDE_CONFIG_DIR`. Ignore a rela
 
 Each job tries to claim `~/.claude/stopover/leases/<session>.json` with `ifVersion`. The lease identifies the owner and attempt. It expires after 12 minutes and renews every five minutes. A competing job logs `skipped:other-process`. If release failed, the same process can reclaim its inactive lease with `ifVersion`.
 
-Only a storage error during acquisition lets a manual job start without a lease. Auto logs `skipped:lease-error` and stops. After acquisition, a storage error during a check or renewal stops either kind of job. If compaction or `/clear` is already running, Stopover preserves the result and checks the recorded error before any retry.
+Only a storage error during acquisition lets a manual job start without a lease. Auto logs `skipped:lease-error` and retries with backoff. After acquisition, a storage error during a check or renewal stops either kind of job. If compaction or `/clear` is already running, Stopover preserves the result and checks the recorded error before any retry.
 
 Stopover checks the file version first so a partial read during renewal cannot invalidate a matching lease. It checks ownership after the last note read before `/clear` and renews a lease with less than a minute left. Release uses the last version the owner wrote.
 
 ### Automatic notes and compaction
 
-Evaluate Auto when a session starts or loads, when the user selects Auto and when a main turn ends. Ignore subagent and card turns. Keep one timer. Wait for a context measurement after compaction. Check for a cold or expired prompt cache when scheduling, at launch and just before sending a card prompt. Require a warm cache until the first main answer after startup or load. After that, missing cache data allows Auto to run.
+Evaluate Auto when a session starts or loads, when the user selects Auto, when a main turn ends and between the steps of a main turn. Ignore subagent and card turns. Keep one timer. Wait for a context measurement after compaction. Check for a cold or expired prompt cache when scheduling, at launch and just before sending a card prompt. Require a warm cache until the first main answer after startup or load. After that, missing cache data allows Auto to run.
 
-- At or above the effective limit, wait three seconds after an answer or initialization (`limit`).
+- At or above the effective limit, wait three seconds after an answer or initialization and one minute after a turn that ended in an error (`limit`).
 - Below the limit and at or above `max(200000, (B + limit) / 2)`, wait 45 minutes from the last model response (`idle`).
 
-Typing, submitting a message or starting another main turn cancels the timer. Recheck a pending retry when the composer empties or the next turn ends. If a fresh measurement changes the trigger, restart the timer for that trigger. Before launch check the session ID, generation, mode and current token count. Wait for Claude to be idle with no draft or active tools. When blocked, check again at five-minute intervals up to twice. Background shells only prevent handoff.
+Typing, submitting a message or starting another main turn cancels the timer. Recheck a pending retry when the composer empties or the next turn ends. If a fresh measurement changes the trigger, restart the timer for that trigger. Before launch check the session ID, generation, mode and current token count. Wait for the main turn to end with no draft or active main tools. When blocked, check again every five minutes while the cache is warm, and at once when `session.state` turns idle. Background shells only prevent handoff.
 
-`auto` stores the failure count, the next eligible time and the last trigger and result. Retry after one minute and then five minutes. The third failure logs `auto:gave-up` and shows one notice. A rejected automatic prompt gets one retry after a minute. An explicit engine skip ends retries for this crossing. Reset on successful compaction, a new session, `/clear` or a drop below the trigger's minimum.
+Session status is `busy` while a background agent runs, so follow the main turn through `turn.start` and `turn.complete`. Once it has ended, a `busy` status does not block an automatic job. The engine runs a queued `/compact` beside a running agent, the agent survives and its notification starts a turn on the compacted conversation. List running agents from `$.agent.list()` with their IDs in the summary instructions. A turn that such a notification starts cancels the timer without delaying the next attempt. A manual job still waits for `idle`.
 
-User interruptions leave the count alone. Wait one minute after the first interruption and five after the next. Once a card turn has actually started, interrupting it also sets a ten-minute minimum before another automatic card turn. Esc logs `skipped:interrupted`.
+#### Inside a running turn
+
+`$.session.compact` and `$.command.run` only work between turns. Ending the turn to compact it loses work: a one-shot `claude -p` exits with the rest undone, and a host treats the cut turn as finished or stopped. The engine compacts between two steps by itself when the context passes its own limit, so let it do that at Stopover's limit.
+
+After the last main tool result of a step, if the context is at or above the effective limit, set `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` through `$.env.set` to a share of the window just below the current count. The engine checks before its next request and raises `session.compact` with trigger `auto`. Restore the previous value as soon as that event arrives, before forwarding it, so no agent or child process sees the lowered limit. Also restore it at the next step, at the end of the turn, on a new turn and on reset. The percentage leaves the engine's blocking limit alone, unlike `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. Never write a settings file for this.
+
+Save the backup first, as for any engine event. Without one, answer with a skip and log `skipped:no-backup`. Log success as `compacted:in-turn` with kind `auto-compact`. After a skip or a failure the turn continues and the next attempt waits for its backoff. If the next step starts without a compaction event, log `skipped:engine-declined`. While the limit is lowered, answer an agent's own `auto` event with a skip. If the write returns after the turn has gone on, put the previous value back again. Hold back while failures wait for their backoff or for an answer. Do not ask in Manual mode, with cards enabled (`deferred:turn-cards`), when engine auto-compaction is off (`deferred:turn-engine-off`), when the variable cannot be written (`deferred:turn-denied`) or while the prompt box holds a draft. The check gets three seconds, because the turn waits for it.
+
+#### Retries
+
+While the context is past the limit, every result must leave a timer or name the event that brings Auto back. `retryKind` in `logic.ts` holds the rule for each result, and an unlisted one counts as a failure.
+
+| Kind | Results | Next attempt |
+| --- | --- | --- |
+| `backoff` | `failed:…`, `skipped:compact`, `skipped:no-backup`, `skipped:lease-error`, `skipped:engine-declined` | 1, 5, 10, then every 20 minutes. Counts as a failure. |
+| `wait` | `skipped:blocked`, `skipped:command`, `skipped:host-wait`, `skipped:other-process` | 1 minute, then every 5. No failure, unless a card turn was spent. |
+| `input` | `skipped:user-turn`, `skipped:edit`, `skipped:interrupted`, `skipped:replaced` | 1 minute, then 5. A running turn or a draft in the prompt box comes first. |
+| `answer` | `skipped:stopped`, `skipped:cold-cache` | After the next answer. |
+| `engine` | `skipped:engine-compacted` | One minute after an engine compaction that did not complete. |
+
+`auto` stores the failure count, the next eligible time, the last trigger and result, and whether the next answer has to come first. That applies after six failures, or three that spent a card turn. The third failure shows one notice. A failed manual job hands the crossing back to Auto after a minute. Reset on successful compaction, a new session, `/clear` or a drop below the trigger's minimum.
+
+Host calls can hang. Arm the next look (`GUARD`, seven minutes) before each evaluation and before the result of a cancelled job is written, and cancel it afterwards. Give up on a preparation after 2 minutes, on a job that never answers after 17, manual jobs in Auto mode included, on an engine compaction that never reports after 15 and on a reminder write after 30 seconds. A new main turn clears tool and engine flags left by the last one. The session state itself cannot be bounded this way: reads wait for a pending write.
+
+Log `deferred:<reason>` when the context is past the limit and Auto waits, once for each new reason: `stopped`, `cold-cache`, `draft`, `busy`, `engine-first`, `engine-compacting`, `no-measurement`, `error` or one of the `turn-` reasons above.
+
+User interruptions leave the count alone and do not move an attempt that is already planned. Once a card turn has actually started, interrupting it also sets a ten-minute minimum before another automatic card turn. Esc logs `skipped:interrupted`.
 
 Both timers use `kind: auto-compact`. With cards disabled, proceed directly to compaction after saving a backup. With cards enabled, when the triggering answer updated its own section during a tool call, reuse the block after checking it again. Otherwise ask for a card only if a backup exists. Auto never invokes `/clear`.
 
@@ -148,7 +174,7 @@ For a known desktop incompatibility, queue `/compact stopover-<n>-<n>`. Only a m
 
 ### 5. Engine compactions
 
-For main-session `auto` and unmarked `manual` events, start the snapshot in `session.compact`. The first `BACKUP_WAIT` (5 seconds) covers session lookup and attempt creation as well as the backup. Call `next(e)` once even if preparation or the backup fails. Race the work against an abortable `clock.sleep`. A refused sleep ends the wait immediately. Stopover's own requests already saved a backup or verified a card in section 4. Pass `precompute` and subagent events through untouched.
+For main-session `auto` and unmarked `manual` events that Stopover did not ask for, start the snapshot in `session.compact`. The first `BACKUP_WAIT` (5 seconds) covers session lookup and attempt creation as well as the backup. Call `next(e)` once even if preparation or the backup fails. Race the work against an abortable `clock.sleep`. A refused sleep ends the wait immediately. Stopover's own requests already saved a backup or verified a card in section 4. Pass `precompute` and subagent events through untouched.
 
 The engine can replace the transcript during compaction. When the timer expires or the host refuses it, forward the event and try to save up to 32 messages supplied with it. Use the original session lookup and wait for the home directory if necessary. Naming this file requires no clock call. If the transcript read stalls and the message backup fails, keep the known transcript path in the reminder. Ignore transcript reads that finish after forwarding. The first verified backup wins, even if both writes finish. With an empty event, discard late transcript reads and any live messages still in flight. Ignore transcript sizes read after forwarding. After success, wait up to another 5 seconds for a pending backup. If it still hasn’t finished, record `backup: none` and return the engine result without waiting for the log. A later write can leave a file on disk but cannot change the reminder.
 

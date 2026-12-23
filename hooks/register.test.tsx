@@ -54,7 +54,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
   const versions = new Map<string, number>()
   const data = {
     breakdown: undefined as SessionUsage['context']['breakdown'], breakdownCalls: 0, breakdownError: false,
-    id, clock, u, delays: [] as number[], draft: '', cwd: '/work', drop: false, stripContext: false, skipHook: false,
+    id, clock, u, delays: [] as number[], draft: '', cwd: '/work', drop: false as boolean | string, stripContext: false, skipHook: false,
     replaceTranscript: false, toasts: [] as string[], transcript: '/work/main.jsonl',
     source: JSON.stringify({ type: 'user', message: { content: 'keep this' } }), range: [] as (number | undefined)[],
     times: new Map<string, number>(), links: new Set<string>(),
@@ -140,7 +140,7 @@ function engine(on: On, client: Engine, env: Record<string, string> = { HOME: '/
     if (!data.skipHook && next.origin.plugin === 'stopover' && !e.context) {
       return client.prompt.submit({ text: e.text, origin: plugin, wait: false })
     }
-    if (data.drop) return { drop: 'blocked' }
+    if (data.drop) return { drop: data.drop === true ? 'blocked' : data.drop }
     data.prompts.push(e.text)
     data.contexts.push(e.context)
     return { text: e.text, ...(!data.stripContext && e.context ? { context: e.context } : {}) }
@@ -970,14 +970,19 @@ test('Sürüm çakışmasını tekrar dener, günlük 2000 satır ve durum son 5
 
 // The kit replaces a thrown compact error with its own validation error.
 // Exercise the registered hooks with the desktop host's actual rejection instead.
-function desktopHost(auto = false, disk = new Map<string, string>(), versions = new Map<string, number>(), handoffFile = note) {
+// Let every promise that can settle do so.
+async function settle() {
+  for (let i = 0; i < 500; i++) await undefined
+}
+
+function desktopHost(auto = false, disk = new Map<string, string>(), versions = new Map<string, number>(), handoffFile = note, handoffCards = true) {
   type Handler = ($: EngineInterface, event: unknown, next: (e: SessionCompactInput) => object) => Promise<SessionCompactResult>
   const hooks = new Map<string, Handler>()
   const collect = (name: string, match: Handler | object, handler?: Handler) => {
     if (!hooks.has(name)) hooks.set(name, handler ?? match as Handler)
     return { catch() {} }
   }
-  registerStopover(collect as unknown as On, { handoffCards: true, mode: auto ? 'auto' : 'manual', compactAt: 250000, language: 'en', handoffFile })
+  registerStopover(collect as unknown as On, { handoffCards, mode: auto ? 'auto' : 'manual', compactAt: 250000, language: 'en', handoffFile })
   const state = new Map<string, { value: unknown; version: number }>()
   let now = 0
   const timers = new Set<{ at: number; run: () => Promise<void> }>()
@@ -985,7 +990,8 @@ function desktopHost(auto = false, disk = new Map<string, string>(), versions = 
   const d = {
     id, disk, prompts: [] as string[], toasts: [] as string[], marks: [] as string[],
     compacts: [] as SessionCompactInput[], calls: [] as number[], draft: '',
-    status: 'idle' as SessionState['status'] | undefined,
+    status: 'idle' as SessionState['status'] | undefined, tokens: 300000, onCommand: undefined as (() => void) | undefined,
+    agents: [] as object[], env: new Map<string, string | undefined>(),
     records: () => (d.disk.get(logPath) ?? '').trim().split('\n').map(line => JSON.parse(line)),
     reject: () => { throw Error('compaction here runs inside a turn') },
     async advance(ms: number) {
@@ -995,9 +1001,13 @@ function desktopHost(auto = false, disk = new Map<string, string>(), versions = 
         if (!timer || timer.at > end) break
         now = timer.at
         timers.delete(timer)
-        await timer.run()
+        // A real clock does not wait for a callback whose host call never settles.
+        await Promise.race([timer.run(), settle()])
+        // The work it woke can set the next timer.
+        await settle()
       }
       now = end
+      await settle()
     },
   }
   const source = JSON.stringify({ type: 'user', message: { content: 'keep this' } })
@@ -1010,7 +1020,7 @@ function desktopHost(auto = false, disk = new Map<string, string>(), versions = 
       },
     },
     session: {
-      id: () => d.id, usage: () => ({ context: { tokens: 300000, window: 1000000 }, promptCache: { isWarm: true, ttl: '1h', expiresAt: 60 * MINUTE } }),
+      id: async () => d.id, usage: () => ({ context: { tokens: d.tokens, window: 1000000 }, promptCache: { isWarm: true, ttl: '1h', expiresAt: 60 * MINUTE } }),
       info: () => ({ transcriptPath: '/work/main.jsonl', state: { status: d.status } }),
       compact: () => { d.calls.push(now); return d.reject() },
     },
@@ -1041,16 +1051,21 @@ function desktopHost(auto = false, disk = new Map<string, string>(), versions = 
         return { cancel: () => timers.delete(timer) }
       },
     },
-    env: { get: (name: string) => name === 'HOME' ? '/home/test' : undefined },
+    agent: { list: async () => d.agents },
+    env: {
+      get: (name: string) => name === 'HOME' ? '/home/test' : d.env.get(name),
+      set: async (name: string, value?: string) => { d.env.set(name, value); return {} },
+    },
     prompt: { read: () => ({ text: d.draft }), submit: ({ text }: { text: string }) => { d.prompts.push(text); return {} } },
     stopoverRelay: { armPrompt() {}, status: () => ({ injected: true }), disarm() {} },
-    command: { register() {}, run: ({ args }: { args: string }) => d.marks.push(args) },
+    command: { register() {}, run: async ({ args }: { args: string }) => { d.onCommand?.(); d.marks.push(args) } },
     ui: { toast: (text: string) => d.toasts.push(text), log() {} },
   } as unknown as EngineInterface
+  const stopped = new AbortController()
   const dispatch = (name: string, event: object, next: (e: SessionCompactInput) => object = () => ({})) =>
-    hooks.get(name)!(host, event, next)
+    hooks.get(name)!(host, event, Object.assign((e: SessionCompactInput) => next(e), { signal: stopped.signal, origin: { plugin: 'engine' } }))
   return Object.assign(d, {
-    dispatch, host, state,
+    dispatch, host, state, stopped,
     async start(before = '', load = false) {
       if (before) d.disk.set(note, before)
       if (load) await dispatch('session.load', { id }, () => ({ id }))
@@ -1082,6 +1097,742 @@ for (const status of ['idle', undefined] as const) {
     expect(d.records().map(r => r.result)).toEqual(['started', 'compacted:summarizer'])
   })
 }
+
+// Claude Code 2.1.354 rejects with this text after a Stop until someone sends input.
+const stopReason = 'the session was stopped and nobody has sent input since'
+const held = () => { throw Error('HooksError: stopover: $.command.run: ' + stopReason) }
+
+async function desktopAuto(cards = false) {
+  const d = desktopHost(true, undefined, undefined, note, cards)
+  const answer = async (turnId: string) => {
+    await d.dispatch('turn.start', { text: 'Devam', turnId })
+    await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId })
+  }
+  // These scenarios outlast the default host's one-hour cache.
+  const breakdown = { ...summary, rawMaxTokens: 1000000, autoCompactThreshold: 967000 }
+  d.host.session.usage = (async () => ({ context: { tokens: d.tokens, window: 1000000, breakdown }, promptCache: { isWarm: true, ttl: '1h' } })) as unknown as EngineInterface['session']['usage']
+  await d.dispatch('session.start', {})
+  // One model response and the tools it asked for.
+  const step = async (tokens: number, tools = 1, turnId = 't1') => {
+    d.tokens = tokens
+    const usage = { input_tokens: tokens, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'claude-fable' }
+    const stream = d.dispatch('turn.step', { turnId, index: 0 }, async function* () {
+      return { usage, toolUses: Array(tools).fill({ name: 'Bash', input: {} }) }
+    } as never) as unknown as AsyncGenerator
+    while (!(await stream.next()).done);
+    for (let i = 0; i < tools; i++) await d.dispatch('tool.call', { tool: 'Bash', command: 'pwd' })
+  }
+  // What Claude Code does before its next request once its own limit is below the context.
+  const engine = (answer: () => object = () => ({ messages, tokensBefore: d.tokens, tokensAfter: 30000 })) =>
+    d.dispatch('session.compact', { trigger: 'auto', messages }, e => { d.compacts.push(e); return answer() })
+  return Object.assign(d, { answer, step, engine, results: () => d.records().map(r => r.result) })
+}
+
+type Auto = Awaited<ReturnType<typeof desktopAuto>>
+const percent = 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'
+
+test('Stop sonrası reddedilen komut deneme saymaz ve sonraki yanıttan sonra özetler', async () => {
+  const d = await desktopAuto()
+  d.onCommand = held
+  await d.advance(3000)
+  expect(d.results()).toEqual(['started', 'skipped:stopped'])
+  expect(d.records().at(-1).error).toContain('$.command.run: ' + stopReason)
+  expect(d.records()[0].error).toBeUndefined()
+  expect(d.disk.has(leasePath)).toBe(false)
+  // Without new input every retry would be refused too.
+  await d.advance(60 * MINUTE)
+  await d.dispatch('turn.start', { text: 'Yarım', turnId: 't1' })
+  await d.dispatch('turn.complete', { reason: 'aborted', isAborted: true, answer: '', turnId: 't1' })
+  await d.advance(60 * MINUTE)
+  expect(d.results()).toEqual(['started', 'skipped:stopped'])
+  expect(d.toasts).toEqual([])
+  d.onCommand = undefined
+  await d.answer('t2')
+  await d.advance(3000)
+  await d.deliver(d.marks[0])
+  expect(d.results()).toEqual(['started', 'skipped:stopped', 'started', 'compacted:summarizer'])
+  expect(d.records().at(-1).error).toBeUndefined()
+})
+
+test('Stop sonrası elle özet nedeni ve çıkış yolunu söyler', async () => {
+  const d = desktopHost(false, undefined, undefined, note, false)
+  await d.dispatch('session.start', {})
+  d.onCommand = held
+  await d.dispatch('command.run', { command: 'stopover-compact', args: '' })
+  await d.advance(0)
+  expect(d.records().map(r => r.result)).toEqual(['started', 'skipped:stopped'])
+  expect(d.toasts).toHaveLength(1)
+  expect(d.toasts[0]).toContain('type /compact')
+})
+
+test('Komut hatası maskeli kaydedilir ve seyrelen aralıklarla yeniden denenir', async () => {
+  const d = await desktopAuto()
+  const secret = 'sk-ant-' + 'a1B2'.repeat(10)
+  d.onCommand = () => { throw Error('queue closed\n  token=' + secret + ' ' + 'x'.repeat(500)) }
+  await d.advance(3000)
+  const failures = ['started', 'failed:command']
+  for (const [i, minutes] of [1, 5, 10, 20].entries()) {
+    expect(d.results()).toEqual(Array(i + 1).fill(failures).flat())
+    await d.advance(minutes * MINUTE - 1)
+    expect(d.results()).toHaveLength(2 * (i + 1))
+    await d.advance(1)
+  }
+  for (const row of d.records().filter(r => r.result !== 'started')) {
+    expect(row.error).toContain('queue closed')
+    expect(row.error).not.toContain('sk-ant')
+    expect(row.error).not.toContain('\n')
+    expect(row.error.length).toBeLessThanOrEqual(300)
+  }
+  expect(d.toasts).toHaveLength(1)
+  d.onCommand = undefined
+  await d.advance(20 * MINUTE)
+  await d.deliver(d.marks[0])
+  expect(d.results().slice(-2)).toEqual(['started', 'compacted:summarizer'])
+})
+
+test('Arka plan ajanı çalışırken tur biter bitmez özetlenir ve özet ajanı adıyla bilir', async () => {
+  const d = await desktopAuto()
+  await d.dispatch('turn.start', { text: 'Devam', turnId: 't1' })
+  d.status = 'busy'
+  d.agents = [{ id: 'a1b2', description: 'depo\ntaraması', type: 'Explore', name: 'tarayici', status: 'running' },
+    { id: 'c3d4', description: 'bitti', type: 'Explore', status: 'completed' }]
+  // The agent is in the middle of its own tools.
+  void d.dispatch('tool.call', { tool: 'Write', file_path: '/work/a', content: '', agentId: 'a1b2' }, () => new Promise(() => {}))
+  await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+  // The person's message put the attempt off by a minute.
+  await d.advance(MINUTE)
+  expect(d.marks).toHaveLength(1)
+  await d.deliver(d.marks[0])
+  expect(d.results()).toEqual(['started', 'compacted:summarizer'])
+  expect(d.compacts[0]?.instructions).toContain('- depo taraması (Explore, id a1b2, name tarayici)')
+  expect(d.compacts[0]?.instructions).not.toContain('c3d4')
+})
+
+test('Ana tur sürerken ya da durumu bilinmezken meşgul oturum özetlenmez, boşalınca beklemeden özetlenir', async () => {
+  const d = await desktopAuto()
+  d.status = 'busy'
+  // Loaded beside a running turn: no turn event has told the plugin that the main conversation is free.
+  await d.advance(20 * MINUTE)
+  expect(d.marks).toEqual([])
+  expect(d.results()).toEqual(['deferred:busy'])
+  d.status = 'idle'
+  await d.dispatch('session.state', { status: 'idle' })
+  await d.advance(3000)
+  expect(d.marks).toHaveLength(1)
+})
+
+test('Ajan raporunun başlattığı tur denemeyi ertelemez, kullanıcının turu erteler', async () => {
+  for (const [text, wait] of [['<task-notification>\n<task-id>a1</task-id>', 3000], ['Devam', MINUTE]] as const) {
+    const d = await desktopAuto()
+    await d.dispatch('turn.start', { text, turnId: 't1' })
+    await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+    await d.advance(wait - 1)
+    expect(d.marks).toEqual([])
+    await d.advance(1)
+    expect(d.marks).toHaveLength(1)
+  }
+})
+
+test('Uzun turda sınır aşılınca motor turu bölmeden özetler, kendi sınırı hemen geri gelir', async () => {
+  for (const previous of [undefined, '80']) {
+    const d = await desktopAuto()
+    d.env.set(percent, previous)
+    await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+    await d.step(249999)
+    expect(d.env.get(percent)).toBe(previous)
+    d.agents = [{ id: 'a1b2', description: 'tarama', type: 'Explore', status: 'running' }]
+    let during: string | undefined = 'unset'
+    d.tokens = 300000
+    await d.step(300000, 2)
+    expect(d.env.get(percent)).toBe('28')
+    await d.engine(() => {
+      during = d.env.get(percent)
+      return { messages, tokensBefore: 300000, tokensAfter: 30000 }
+    })
+    // An agent or a program that starts during the summary must see the person's own value.
+    expect(during).toBe(previous)
+    expect(d.compacts[0]?.instructions).toContain('- tarama (Explore, id a1b2)')
+    await settle()
+    expect(d.records().map(r => [r.kind, r.trigger, r.result, r.backup, r.tokensBefore, r.tokensAfter])).toEqual([
+      ['auto-compact', 'limit', 'started', undefined, 300000, null],
+      ['auto-compact', 'limit', 'compacted:in-turn', 'transcript', 300000, 30000],
+    ])
+    expect(d.toasts).toHaveLength(1)
+    expect(d.toasts[0]).toContain('Conversation compacted. Snapshot saved at')
+    // Nothing ended the turn or sent a prompt.
+    expect(d.marks).toEqual([])
+    expect(d.prompts).toEqual([])
+    await d.step(45000)
+    await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+    await d.advance(20 * MINUTE)
+    expect(d.compacts).toHaveLength(1)
+    expect(d.records().at(-1).contextAfter).toBe(45000)
+  }
+})
+
+test('Tur içi özet bütün paralel araçların bitmesini bekler', async () => {
+  const d = await desktopAuto()
+  await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  let release = () => {}
+  await d.step(300000, 0)
+  const gate = new Promise<void>(resolve => { release = resolve })
+  // Streaming starts the tools before the response has ended.
+  const stream = d.dispatch('turn.step', { turnId: 't1', index: 1 }, async function* () {
+    return { usage: { input_tokens: 300000, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'm' },
+      toolUses: [{ name: 'Bash', input: {} }, { name: 'Bash', input: {} }] }
+  } as never) as unknown as AsyncGenerator
+  const response = stream.next()
+  const slow = d.dispatch('tool.call', { tool: 'Bash', command: 'a' }, () => gate as never)
+  await d.dispatch('tool.call', { tool: 'Bash', command: 'b' })
+  await response
+  expect(d.env.get(percent)).toBeUndefined()
+  release()
+  await slow
+  expect(d.env.get(percent)).toBe('28')
+})
+
+test('Tur içi özet reddedilir, atlanır ya da hiç başlamazsa tur sürer ve sonraki deneme aralıkla gelir', async () => {
+  for (const outcome of ['veto', 'hata', 'başlamadı', 'yedek yok']) {
+    const d = await desktopAuto()
+    const write = d.host.fs.write
+    if (outcome === 'yedek yok') {
+      d.host.fs.write = (async (path: string, text: string, options: { ifVersion: number }) => {
+        if (path.includes('/snapshots/')) throw Error('disk')
+        return write(path, text, options)
+      }) as EngineInterface['fs']['write']
+    }
+    await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+    await d.step(300000)
+    expect(d.env.get(percent)).toBe('28')
+    if (outcome === 'veto') expect((await d.engine(() => ({ skip: 'PreCompact blocked' }))).skip).toBe('PreCompact blocked')
+    if (outcome === 'hata') await expect(d.engine(() => { throw Error('overloaded') })).rejects.toThrow('overloaded')
+    if (outcome === 'yedek yok') {
+      expect((await d.engine()).skip).toContain('couldn’t save a note or backup')
+      expect(d.compacts).toEqual([])
+    }
+    const result = { veto: 'skipped:compact', hata: 'failed:compact', başlamadı: 'skipped:engine-declined', 'yedek yok': 'skipped:no-backup' }[outcome]!
+    // The engine sends its next request right away, still inside the same turn.
+    await d.step(301000)
+    expect(d.env.get(percent)).toBeUndefined()
+    expect(d.results().filter(r => r !== 'snapshot:none')).toEqual(['started', result])
+    if (outcome === 'veto') expect(d.records().at(-1).error).toBe('PreCompact blocked')
+    if (outcome === 'hata') expect(d.records().at(-1).error).toContain('overloaded')
+    d.host.fs.write = write
+    await d.advance(MINUTE - 1)
+    await d.step(302000)
+    expect(d.env.get(percent)).toBeUndefined()
+    await d.advance(1)
+    await d.step(303000)
+    expect(d.env.get(percent)).toBe('28')
+    await d.engine()
+    await settle()
+    expect(d.results().at(-1)).toBe('compacted:in-turn')
+  }
+})
+
+test('Tur içi özet yalnız Auto kipinde ve engel yokken istenir, nedeni bir kez yazılır', async () => {
+  const cases: [string, string | undefined, (d: Awaited<ReturnType<typeof desktopAuto>>) => unknown][] = [
+    ['kartlar', 'deferred:turn-cards', () => {}],
+    ['taslak', 'deferred:draft', d => { d.draft = 'yarım' }],
+    ['motor özeti kapalı', 'deferred:turn-engine-off', d => {
+      d.host.session.usage = (async () => ({ context: { tokens: d.tokens, window: 1000000 }, promptCache: { isWarm: true, ttl: '1h' } })) as unknown as EngineInterface['session']['usage']
+    }],
+    ['yazma yasağı', 'deferred:turn-denied', d => { d.host.env.set = (async () => ({ deny: 'managed' })) as EngineInterface['env']['set'] }],
+    ['eşik altı', undefined, d => { d.tokens = 200000 }],
+  ]
+  for (const [name, reason, prepare] of cases) {
+    const d = await desktopAuto(name === 'kartlar')
+    await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+    await prepare(d)
+    // The cached engine reading outlives a change made before the first turn.
+    await d.advance(2 * MINUTE)
+    for (let i = 0; i < 3; i++) await d.step(name === 'eşik altı' ? 200000 : 300000 + i)
+    expect(d.env.get(percent)).toBeUndefined()
+    expect(d.disk.has(logPath) ? d.results() : []).toEqual(reason ? [reason] : [])
+  }
+  const manual = desktopHost(false, undefined, undefined, note, false)
+  await manual.dispatch('session.start', {})
+  await manual.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  await manual.dispatch('tool.call', { tool: 'Bash', command: 'pwd' })
+  expect(manual.env.size).toBe(0)
+})
+
+test('Yarıda kesilen tur motor sınırını geri getirir', async () => {
+  const d = await desktopAuto()
+  await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  await d.step(300000)
+  expect(d.env.get(percent)).toBe('28')
+  await d.dispatch('turn.complete', { reason: 'aborted', isAborted: true, answer: '', turnId: 't1' })
+  expect(d.env.get(percent)).toBeUndefined()
+  // A Stop blocks plugin requests, so the next answer comes first.
+  await d.advance(60 * MINUTE)
+  expect(d.results()).toEqual(['started', 'skipped:stopped'])
+  expect(d.marks).toEqual([])
+  await d.answer('t2')
+  await d.advance(3000)
+  expect(d.marks).toHaveLength(1)
+})
+
+test('Tur içi özet sürerken Stop sonucu yitirmez ve hata sayılmaz', async () => {
+  const d = await desktopAuto()
+  await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  await d.step(300000)
+  const { write } = d.host.fs
+  await expect(d.engine(() => {
+    // Claude Code cancels the host calls of a hook that was running when the person pressed Stop.
+    d.host.fs.write = (async () => { throw Error('remote-cancel') }) as EngineInterface['fs']['write']
+    d.stopped.abort()
+    throw Error('Request was aborted')
+  })).rejects.toThrow('aborted')
+  const stream = d.dispatch('turn.step', { turnId: 't1', index: 1 }, async function* () { throw Error('Request was aborted') } as never) as unknown as AsyncGenerator
+  await expect(stream.next()).rejects.toThrow('aborted')
+  d.host.fs.write = write
+  await d.dispatch('turn.complete', { reason: 'aborted', isAborted: true, answer: '', turnId: 't1' })
+  await d.advance(60 * MINUTE)
+  expect(d.results()).toEqual(['started', 'skipped:stopped'])
+  expect(d.env.get(percent)).toBeUndefined()
+  await d.answer('t2')
+  await d.advance(3000)
+  expect(d.marks).toHaveLength(1)
+})
+
+test('Auto kipini bekleyen motor deneme hakkı yakmaz, aralıkla yeniden denenir', async () => {
+  const d = await desktopAuto()
+  d.onCommand = () => { throw Error('$.command.run: the session is waiting for auto mode') }
+  await d.advance(3000)
+  expect(d.results()).toEqual(['started', 'skipped:host-wait'])
+  await d.advance(MINUTE + 10 * 5 * MINUTE)
+  expect(d.results()).toHaveLength(24)
+  expect(new Set(d.results())).toEqual(new Set(['started', 'skipped:host-wait']))
+  expect(d.toasts).toEqual([])
+  d.onCommand = undefined
+  await d.advance(5 * MINUTE)
+  await d.deliver(d.marks[0])
+  expect(d.results().at(-1)).toBe('compacted:summarizer')
+})
+
+test('Hatayla biten tur bir dakika sonra özetlenir', async () => {
+  const d = await desktopAuto()
+  await d.dispatch('turn.start', { text: 'Devam', turnId: 't1' })
+  // The first minute belongs to the interrupted timer. Start from a clean crossing.
+  d.tokens = 100000
+  await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+  await d.dispatch('turn.start', { text: 'Devam', turnId: 't2' })
+  d.tokens = 300000
+  await d.dispatch('turn.complete', { reason: 'error', answer: '', turnId: 't2' })
+  await d.advance(MINUTE - 1)
+  expect(d.marks).toEqual([])
+  await d.advance(1)
+  expect(d.marks).toHaveLength(1)
+})
+
+test('Ölçüm ya da ana makine hatası nöbeti bitirmez', async () => {
+  for (const fault of ['ölçüm yok', 'turda hata', 'zamanlayıcıda hata']) {
+    const d = await desktopAuto()
+    const usage = d.host.session.usage
+    const fail = (async () => { throw Error('usage unavailable') }) as EngineInterface['session']['usage']
+    if (fault === 'zamanlayıcıda hata') d.host.session.usage = fail
+    else {
+      if (fault === 'ölçüm yok') d.tokens = undefined as never
+      else d.host.session.usage = fail
+      await d.answer('t1')
+    }
+    await d.advance(3000)
+    expect(d.marks).toEqual([])
+    if (fault === 'zamanlayıcıda hata') expect(d.records().at(-1)).toMatchObject({ result: 'deferred:error', error: 'Error: usage unavailable' })
+    d.tokens = 300000
+    d.host.session.usage = usage
+    await d.advance(5 * MINUTE)
+    expect(d.results()).toContain('started')
+  }
+})
+
+const never = (() => new Promise(() => {})) as never
+
+test('Sonuçlanmayan ana araç, tur bitince Auto kipini tutmaz', async () => {
+  const d = await desktopAuto()
+  await d.dispatch('turn.start', { text: 'Devam', turnId: 't1' })
+  void d.dispatch('tool.call', { tool: 'Bash', command: 'pwd' }, never)
+  await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+  await d.advance(MINUTE)
+  expect(d.marks).toHaveLength(1)
+})
+
+test('Sonuç bildirmeyen motor özeti Auto kipini on beş dakikadan uzun tutmaz', async () => {
+  const d = await desktopAuto()
+  void d.engine(never)
+  await d.advance(14 * MINUTE)
+  expect(d.marks).toEqual([])
+  expect(d.results()).toEqual(['deferred:engine-compacting'])
+  await d.advance(3 * MINUTE)
+  expect(d.results()).toContain('started')
+})
+
+test('Hazırlıkta takılan dosya çağrısı iki dakikada bırakılır', async () => {
+  const d = await desktopAuto()
+  const { stat } = d.host.fs
+  d.host.fs.stat = never
+  await d.advance(3000)
+  expect(d.marks).toEqual([])
+  d.host.fs.stat = stat
+  await d.advance(2 * MINUTE)
+  expect(d.results()).toEqual(['started', 'failed:timeout'])
+  expect(d.disk.has(leasePath)).toBe(false)
+  await d.advance(MINUTE)
+  expect(d.marks).toHaveLength(1)
+})
+
+test('Yanıt vermeyen özet isteği on yedi dakikada bırakılır', async () => {
+  const d = await desktopAuto()
+  d.host.session.compact = never
+  await d.advance(3000 + 17 * MINUTE - 1)
+  expect(d.results()).toEqual(['started'])
+  await d.advance(1)
+  expect(d.results()).toEqual(['started', 'failed:timeout'])
+  d.host.session.compact = (async () => ({ messages, tokensBefore: 300000, tokensAfter: 30000 })) as EngineInterface['session']['compact']
+  await d.advance(MINUTE)
+  expect(d.results().at(-1)).toBe('compacted:summarizer')
+})
+
+test('Diske yazılamayan hatırlatma Auto kipini yarım dakikadan uzun tutmaz', async () => {
+  const d = await desktopAuto()
+  // The index of reminders goes to the store after the session state has it.
+  Object.assign(d.host, { store: { set: never, delete: async () => {}, get: async () => undefined, keys: async () => [] } })
+  await d.engine()
+  await settle()
+  // The first answer sets the new base, the second one is past the limit again.
+  d.tokens = 40000
+  void d.answer('t2')
+  await settle()
+  await d.advance(5000)
+  d.tokens = 300000
+  void d.answer('t3')
+  await settle()
+  await d.advance(15_000)
+  expect(d.results()).toEqual(['compacted'])
+  await d.advance(2 * MINUTE)
+  expect(d.results()).toContain('started')
+})
+
+test('Tur sonunda takılan günlük yazımı aynı turun özetini engellemez', async () => {
+  const d = await desktopAuto()
+  await d.engine()
+  await settle()
+  const { stat } = d.host.fs
+  const log = (answer: () => unknown) => {
+    d.host.fs.stat = ((path: string) => path === logPath ? answer() : stat(path)) as EngineInterface['fs']['stat']
+  }
+  // The size after the compaction could not be logged, so the next turn end tries again and hangs.
+  log(() => { throw Error('disk') })
+  d.tokens = 40000
+  await d.answer('t2')
+  log(never)
+  d.tokens = 300000
+  void d.answer('t3')
+  await settle()
+  await d.advance(4000)
+  d.host.fs.stat = stat
+  await d.advance(MINUTE)
+  expect(d.results()).toContain('started')
+})
+
+test('Kutu gönderimle boşalır ya da mesaj düşürülürse Auto tur beklemeden geri gelir', async () => {
+  for (const action of ['yerel komut', 'düşen mesaj', 'yoklama sırasında düşen mesaj']) {
+    const d = await desktopAuto()
+    if (action === 'yoklama sırasında düşen mesaj') {
+      // Only a look is pending here, not an attempt.
+      d.onCommand = () => { throw Error('queue closed') }
+      await d.dispatch('command.run', { command: 'stopover-compact', args: '' })
+      await d.advance(0)
+      d.onCommand = undefined
+    } else await d.advance(1000)
+    // Sending a local command empties the box without prompt.edit and starts no turn.
+    if (action === 'yerel komut') await d.dispatch('prompt.edit', { inputText: '/cost' })
+    else await d.dispatch('prompt.submit', { text: 'x', origin }, () => ({ drop: 'blocked' }))
+    const before = d.marks.length
+    await d.advance(8 * MINUTE)
+    expect(d.marks.length).toBeGreaterThan(before)
+  }
+})
+
+test('Sonuç yazıldıktan sonra ölçüm hata verse ya da takılsa da yeni deneme gelir', async () => {
+  for (const fault of [never, (async () => { throw Error('usage unavailable') }) as never]) {
+    const d = await desktopAuto()
+    const { usage } = d.host.session
+    d.onCommand = () => {
+      d.host.session.usage = fault
+      throw Error('queue closed')
+    }
+    await d.advance(3000).catch(() => {})
+    await settle()
+    expect(d.results()).toEqual(['started', 'failed:command'])
+    d.host.session.usage = usage
+    d.onCommand = undefined
+    await d.advance(10 * MINUTE)
+    expect(d.results().slice(2)).toContain('started')
+  }
+})
+
+test('Özet sürerken yazılıp silinen harf, özet hata verince nöbeti bitirmez', async () => {
+  const d = await desktopAuto()
+  let fail = (_: unknown) => {}
+  d.host.session.compact = (() => new Promise((_, reject) => { fail = reject })) as never
+  await d.advance(3000)
+  await d.dispatch('prompt.edit', { inputText: 'a' })
+  await d.dispatch('prompt.edit', { inputText: '' })
+  fail(Error('overloaded'))
+  await d.advance(0)
+  expect(d.results()).toEqual(['started', 'skipped:edit'])
+  d.host.session.compact = (async () => ({ messages, tokensBefore: 300000, tokensAfter: 30000 })) as EngineInterface['session']['compact']
+  await d.advance(5 * MINUTE)
+  expect(d.results().at(-1)).toBe('compacted:summarizer')
+})
+
+test('Tur içi hata mesajlarla ya da tek uzun turda sıkı döngüye girmez', async () => {
+  const fail = async (d: Auto) => {
+    if (d.env.get(percent) === undefined) return 0
+    await d.engine(() => { throw Error('overloaded') }).catch(() => {})
+    return 1
+  }
+  const chat = await desktopAuto()
+  let asked = 0
+  for (let i = 0; i < 20; i++) {
+    const turnId = 'm' + i
+    await chat.dispatch('turn.start', { text: 'Devam', turnId })
+    await chat.step(300000 + i, 1, turnId)
+    asked += await fail(chat)
+    await chat.step(300000 + i, 0, turnId)
+    await chat.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId })
+    await chat.advance(MINUTE / 2)
+  }
+  // Ten minutes of messages: at the start, after one minute and after five more.
+  expect(asked).toBeLessThanOrEqual(3)
+
+  const long = await desktopAuto()
+  await long.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  asked = 0
+  for (let i = 0; i < 24 * 12; i++) {
+    await long.step(300000 + i)
+    asked += await fail(long)
+    await long.advance(5 * MINUTE)
+  }
+  expect(asked).toBe(6)
+  await long.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+  await long.advance(3000)
+  expect(long.marks).toHaveLength(1)
+})
+
+test('Yanıtsız kalan elle özet Auto kipini tutmaz', async () => {
+  const d = await desktopAuto()
+  d.host.session.compact = never
+  await d.dispatch('command.run', { command: 'stopover-compact', args: '' })
+  await d.advance(17 * MINUTE)
+  expect(d.records().at(-1)).toMatchObject({ kind: 'manual', result: 'failed:timeout' })
+  await d.advance(2 * MINUTE)
+  expect(d.records().at(-1)).toMatchObject({ kind: 'auto-compact', result: 'started' })
+})
+
+test('Geç yanıtlanan sınır yazımı değeri düşük bırakmaz ve elle /compact işini sahiplenmez', async () => {
+  const d = await desktopAuto()
+  const { set } = d.host.env
+  let release = () => {}
+  let calls = 0
+  d.host.env.set = (async (name: string, value?: string) => {
+    if (!calls++) await new Promise<void>(resolve => { release = resolve })
+    return set(name, value)
+  }) as EngineInterface['env']['set']
+  await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  const running = d.step(300000)
+  await settle()
+  // The turn waits three seconds for this at most.
+  await d.advance(3000)
+  await running
+  await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+  release()
+  await settle()
+  expect(d.env.get(percent)).toBeUndefined()
+  await d.dispatch('session.compact', { trigger: 'manual', messages }, () => ({ messages, tokensBefore: 300000, tokensAfter: 30000 }))
+  await settle()
+  expect(d.records().at(-1)).toMatchObject({ kind: 'official', result: 'compacted' })
+})
+
+test('Sınır ana sohbet için düşükken arka plan ajanı özetlenmez', async () => {
+  const d = await desktopAuto()
+  const agent = () => d.dispatch('session.compact', { trigger: 'auto', messages, agentId: 'a1' }, () => ({ messages }))
+  await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+  expect((await agent()).skip).toBeUndefined()
+  await d.step(300000)
+  expect((await agent()).skip).toBeDefined()
+  await d.engine()
+  expect((await agent()).skip).toBeUndefined()
+})
+
+test('Erteleme nedeni değiştikçe bir kez yazılır', async () => {
+  const d = await desktopAuto()
+  await d.answer('t1')
+  d.draft = 'yarım'
+  await d.advance(31 * MINUTE)
+  expect(d.results()).toEqual(['deferred:draft'])
+  d.draft = ''
+  d.status = 'waiting'
+  await d.advance(10 * MINUTE)
+  expect(d.results()).toEqual(['deferred:draft', 'deferred:busy'])
+  expect(d.records().at(-1)).toMatchObject({ kind: 'auto-compact', trigger: 'limit', tokensBefore: 300000, session: id })
+  // The history names it without crowding out the last results of the band.
+  const status = await d.dispatch('command.run', { command: 'stopover', args: '' }) as unknown as { text: string }
+  expect(status.text).toContain('postponed')
+})
+
+const refuse = (d: Auto, part: string) => {
+  const { write } = d.host.fs
+  d.host.fs.write = (async (path: string, text: string, options: { ifVersion: number }) => {
+    if (path.includes(part)) throw Error('disk')
+    return write(path, text, options)
+  }) as EngineInterface['fs']['write']
+}
+const whenLeased = (d: Auto, then: () => void) => {
+  const { write } = d.host.fs
+  d.host.fs.write = (async (path: string, text: string, options: { ifVersion: number }) => {
+    if (path === leasePath) then()
+    return write(path, text, options)
+  }) as EngineInterface['fs']['write']
+}
+const cardTurn = async (d: Auto, reason: string) => {
+  await d.dispatch('turn.start', { text: d.prompts[0], turnId: 't1' })
+  await d.dispatch('turn.complete', { reason, isAborted: reason === 'aborted', answer: '', turnId: 't1' })
+}
+
+// Every result Stopover can write, and what brings Auto back while the context is still past the limit.
+// timer: on its own. Otherwise the event that does it: answer or turn (the running turn ends).
+// done: compacted, or another conversation. user: only a button or a typed command ends this way.
+// tests/release.test.mjs fails when the code writes a result that is missing here.
+const outcomes: Record<string, { next: 'timer' | 'answer' | 'turn' | 'done' | 'user'; cards?: boolean; cause?: (d: Auto) => unknown }> = {
+  'compacted': { next: 'done', cause: async d => { await d.engine(); await settle() } },
+  'compacted:summarizer': { next: 'done', cause: async d => { await d.advance(3000); await d.deliver(d.marks[0]) } },
+  'compacted:in-turn': { next: 'done', cause: async d => {
+    await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+    await d.step(300000)
+    await d.engine()
+    await settle()
+  } },
+  'compacted:detected': { next: 'done', cause: async d => { await d.advance(3000); d.tokens = 40000; await d.advance(2 * MINUTE) } },
+  'compacted:by-other': { next: 'done', cause: async d => { await d.advance(3000); await d.engine(); await settle() } },
+  'saved:engine-compacted': { next: 'done' },
+  'skipped:session-changed': { next: 'done', cause: async d => { await d.advance(3000); await d.dispatch('session.load', { id: 'other' }, () => ({ id: 'other' })) } },
+  'skipped:blocked': { next: 'timer', cause: async d => { whenLeased(d, () => { d.draft = 'yarım' }); await d.advance(3000) } },
+  'skipped:command': { next: 'timer', cause: async d => { await d.advance(3000); d.draft = 'yarım'; await d.deliver(d.marks[0]) } },
+  'skipped:host-wait': { next: 'timer', cause: async d => { d.onCommand = () => { throw Error('the session is waiting for auto mode') }; await d.advance(3000) } },
+  'skipped:other-process': { next: 'timer', cause: async d => {
+    d.disk.set(leasePath, JSON.stringify({ owner: 'other', attempt: 'x', expiresAt: 5 * MINUTE }))
+    await d.advance(3000)
+  } },
+  'skipped:lease-error': { next: 'timer', cause: async d => { refuse(d, '/leases/'); await d.advance(3000) } },
+  'skipped:no-backup': { next: 'timer', cause: async d => { refuse(d, '/snapshots/'); await d.advance(3000) } },
+  'skipped:compact': { next: 'timer', cause: async d => {
+    await d.advance(3000)
+    await d.dispatch('session.compact', { trigger: 'manual', instructions: d.marks[0], messages }, () => ({ skip: 'PreCompact blocked' }))
+  } },
+  'skipped:engine-declined': { next: 'turn', cause: async d => {
+    await d.dispatch('turn.start', { text: 'Uzun iş', turnId: 't1' })
+    await d.step(300000)
+    await d.step(300000, 0)
+  } },
+  'skipped:engine-compacted': { next: 'timer', cause: async d => {
+    // Claude Code starts its own compaction during the backup, and a hook then vetoes it.
+    const { stat } = d.host.fs
+    let veto = (_: object) => {}
+    d.host.fs.stat = (async (path: string) => {
+      if (path === '/work/main.jsonl') {
+        d.host.fs.stat = stat
+        void d.engine(() => new Promise(resolve => { veto = resolve }))
+      }
+      return stat(path)
+    }) as EngineInterface['fs']['stat']
+    await d.advance(3000)
+    await settle()
+    veto({ skip: 'PreCompact blocked' })
+    await settle()
+  } },
+  'skipped:interrupted': { next: 'timer', cards: true, cause: async d => { await d.advance(3000); await cardTurn(d, 'aborted') } },
+  'failed:card-submit': { next: 'timer', cards: true, cause: async d => { d.host.prompt.submit = (async () => ({ drop: 'blocked' })) as never; await d.advance(3000) } },
+  'failed:command': { next: 'timer', cause: async d => { d.onCommand = () => { throw Error('queue closed') }; await d.advance(3000) } },
+  'failed:compact': { next: 'timer', cause: async d => { d.reject = () => { throw Error('network') }; await d.advance(3000 + 155_000) } },
+  'failed:timeout': { next: 'timer', cause: async d => { await d.advance(3000 + 4 * MINUTE) } },
+  'failed:preparation': { next: 'timer', cause: async d => {
+    const { usage } = d.host.session
+    d.host.session.usage = (async (args?: { breakdown?: string }) => {
+      if (d.disk.has(logPath)) d.host.session.usage = usage
+      if (!args && ++calls === 2) throw Error('usage unavailable')
+      return usage(args as never)
+    }) as EngineInterface['session']['usage']
+    let calls = 0
+    await d.advance(3000)
+  } },
+  'skipped:stopped': { next: 'answer', cause: async d => { d.onCommand = held; await d.advance(3000) } },
+  'skipped:cold-cache': { next: 'answer', cards: true, cause: async d => {
+    const { usage } = d.host.session
+    whenLeased(d, () => { d.host.session.usage = (async () => ({ ...await usage(), promptCache: { isWarm: false, ttl: '1h' } })) as EngineInterface['session']['usage'] })
+    await d.advance(3000)
+  } },
+  'skipped:user-turn': { next: 'turn', cause: async d => { await d.advance(3000); await d.dispatch('turn.start', { text: 'Devam', turnId: 't1' }) } },
+  'skipped:edit': { next: 'timer', cause: async d => { await d.advance(3000); await d.dispatch('prompt.edit', { inputText: 'y' }) } },
+  // The button starts its own compaction in place of the waiting one.
+  'skipped:replaced': { next: 'user' },
+  'cleared': { next: 'user' }, 'saved:note': { next: 'user' }, 'saved:unchanged': { next: 'user' }, 'waiting:handoff': { next: 'user' },
+  'failed:note': { next: 'user' }, 'failed:clear': { next: 'user' }, 'failed:reminder': { next: 'user' },
+  'skipped:clear': { next: 'user' }, 'skipped:handoff-not-cleared': { next: 'user' },
+}
+
+for (const [result, { next, cards, cause }] of Object.entries(outcomes)) {
+  if (!cause) continue
+  test('Sınır üstündeki her sonucun devamı vardır / ' + result, async () => {
+    const d = await desktopAuto(cards)
+    const host = { fs: { ...d.host.fs }, session: { ...d.host.session }, prompt: { ...d.host.prompt } }
+    const { reject } = d
+    await cause(d)
+    const rows = d.results().filter(r => !/^(?:started|snapshot:|card:|deferred:)/.test(r))
+    expect(rows.at(-1)).toBe(result)
+    // The cause goes away. The context stays past the limit unless it was compacted.
+    Object.assign(d.host.fs, host.fs)
+    Object.assign(d.host.session, host.session)
+    Object.assign(d.host.prompt, host.prompt)
+    Object.assign(d, { reject, onCommand: undefined, draft: '', status: 'idle' })
+    const starts = () => d.results().filter(r => r === 'started').length
+    const before = starts()
+    if (next === 'done') {
+      d.tokens = 40000
+      await d.answer('t9')
+      await d.advance(60 * MINUTE)
+      return expect(starts()).toBe(before)
+    }
+    if (next !== 'timer') {
+      await d.advance(60 * MINUTE)
+      expect(starts()).toBe(before)
+      if (next === 'answer') await d.answer('t9')
+      if (next === 'turn') await d.dispatch('turn.complete', { reason: 'answer', answer: 'Bitti', turnId: 't1' })
+    }
+    await d.advance(20 * MINUTE)
+    expect(starts()).toBeGreaterThan(before)
+  })
+}
+
+test('Elle başlatılan iş özetleyemezse Auto bir dakika sonra devralır', async () => {
+  const d = await desktopAuto()
+  d.onCommand = () => { throw Error('queue closed') }
+  await d.dispatch('command.run', { command: 'stopover-compact', args: '' })
+  await d.advance(0)
+  expect(d.records().at(-1)).toMatchObject({ kind: 'manual', result: 'failed:command' })
+  d.onCommand = undefined
+  await d.advance(MINUTE + 3000)
+  expect(d.records().at(-1)).toMatchObject({ kind: 'auto-compact', result: 'started' })
+})
+
+test('Komut içindeki özet hatası da nedeniyle kaydedilir', async () => {
+  const d = await desktopAuto()
+  await d.advance(3000)
+  await d.dispatch('session.compact', { trigger: 'manual', instructions: d.marks[0], messages }, () => { throw Error('API Error: overloaded') })
+  expect(d.records().at(-1)).toMatchObject({ result: 'failed:command', error: 'Error: API Error: overloaded' })
+})
 
 for (const status of ['busy', 'waiting', 'idle', undefined] as const) {
   test('Geçici hata masaüstü kuyruğuna girmez / ' + status, async ($, on) => {
@@ -2133,7 +2884,8 @@ const idlePrompt = 'Stopover: oturum uzun süredir boşta. Önce not alınıyor,
 // mock.clock owns the test host's clock.after hook. Observe it from a separate plugin.
 const timerProbe = { name: 'timer-probe', register(on: On) {
   on('clock.after', ($, e, next) => {
-    $.ui.log('timer:' + e.ms, { to: 'debug' })
+    // Seven minutes is the guard behind every step of Auto. It has tests of its own.
+    if (e.ms !== 420_000) $.ui.log('timer:' + e.ms, { to: 'debug' })
     return next(e)
   })
 } }
@@ -2160,7 +2912,8 @@ for (const language of ['tr', 'en']) {
       await d.clock.advance(2999)
       expect(d.prompts).toEqual([])
       await d.clock.advance(1)
-      expect(d.delays).toEqual([3000, 3000, 5 * MINUTE])
+      // The two-minute timer guards the preparation.
+      expect(d.delays).toEqual([3000, 3000, 2 * MINUTE, 5 * MINUTE])
       expect(d.prompts).toEqual([language === 'tr' ? autoPrompt : 'Stopover: past the alert limit. Saving a note, then compacting the conversation.'])
       expect(d.contexts[0]?.[0]).toContain("Update this session's section in the handoff note")
       expect(changes.at(-1)?.auto).toBeNull()
@@ -2245,7 +2998,7 @@ for (const block of ['taslak', 'meşgul', 'araç', 'eşik altı', 'tur', 'yazma'
     await d.clock.advance(1000)
     const running = block === 'araç' ? tool($) : undefined
     if (block === 'taslak') d.draft = 'devam'
-    if (block === 'meşgul') d.status = 'busy'
+    if (block === 'meşgul') d.status = 'waiting'
     if (block === 'eşik altı') d.measure(249999)
     if (block === 'tur') await $.turn.start({ text: 'devam', turnId: 't1' })
     if (block === 'yazma') await typeDraft($)
@@ -2254,7 +3007,8 @@ for (const block of ['taslak', 'meşgul', 'araç', 'eşik altı', 'tur', 'yazma'
     await d.clock.advance(3000)
     expect(d.prompts).toEqual([])
     expect(d.toasts).toEqual([])
-    expect(d.records()).toEqual([])
+    expect(d.records().map(r => [r.kind, r.result, r.tokensBefore])).toEqual(block === 'taslak' ? [['auto-compact', 'deferred:draft', 300000]]
+      : block === 'meşgul' || block === 'araç' ? [['auto-compact', 'deferred:busy', 300000]] : [])
     const interrupted = block === 'tur' || block === 'yazma'
     if (interrupted) expect(changes.at(-1)?.auto).toMatchObject({ attempts: 0, nextAt: 61000 })
     else expect(changes.at(-1)?.auto).toBeNull()
@@ -2331,9 +3085,9 @@ test('Alt ajan ve yarıda kalan yanıt otomatik not başlatmaz', automatic, asyn
   await finish($, 'yanıt', 'agent')
   await d.clock.advance(3000)
   await $.turn.complete({ answer: 'Eksik', durationMs: 100, isAborted: true, reason: 'answer', turnId: 't1' })
-  await d.clock.advance(3000)
+  await d.clock.advance(60 * MINUTE)
   expect(d.prompts).toEqual([])
-  expect(d.records()).toEqual([])
+  expect(d.records().map(r => r.result)).toEqual(['deferred:stopped'])
 })
 
 test('Manuel mod eşik üstünde ve altında zamanlayıcı kurmaz', { plugins: [timerProbe], options: { mode: 'manual' } }, async ($, on) => {
@@ -2415,7 +3169,7 @@ for (const language of ['tr', 'en']) {
       expect(changes.at(-1)?.auto).toBeNull()
       await completeCard($, d)
       await d.clock.advance(60 * MINUTE)
-      expect(d.delays).toEqual([45 * MINUTE, 45 * MINUTE, 5 * MINUTE, 0])
+      expect(d.delays).toEqual([45 * MINUTE, 45 * MINUTE, 2 * MINUTE, 5 * MINUTE, 0, 30_000])
       expect(d.prompts).toHaveLength(1)
       expect(d.compacts).toHaveLength(1)
       expect(d.compacts[0]?.instructions).toContain(heading + '\nChanged')
@@ -2481,8 +3235,8 @@ test('Boşta bekleme son yanıttan başlar, kesilen tur ve alt ajan süreyi uzat
     expect(d.prompts).toEqual([idlePrompt])
   })
 
-for (const blockedUntil of [45, 50, 55]) {
-  test('Boşta beklerken taslak için en fazla iki kez beş dakika daha bekler / ' + blockedUntil,
+for (const blockedUntil of [45, 50, 55, 60]) {
+  test('Boşta beklerken taslak, önbellek soğuyana kadar beşer dakika bekletir / ' + blockedUntil,
     { ...idleOptions, plugins: [timerProbe] }, async ($, on) => {
       const d = engine(on, $)
       const changes = sessionChanges(on)
@@ -2495,12 +3249,12 @@ for (const blockedUntil of [45, 50, 55]) {
       expect(changes.at(-1)?.auto).toBeNull()
       expect(d.toasts).toEqual([])
       expect(d.records()).toEqual([])
-      expect(d.delays).toEqual(blockedUntil === 45 ? [45 * MINUTE, 45 * MINUTE, 5 * MINUTE] : [45 * MINUTE, 45 * MINUTE, 5 * MINUTE, 5 * MINUTE])
+      expect(d.delays).toEqual([45 * MINUTE, 45 * MINUTE, ...Array((blockedUntil - 40) / 5).fill(5 * MINUTE)])
       d.draft = ''
       await d.clock.advance(5 * MINUTE - 1)
       expect(d.prompts).toEqual([])
       await d.clock.advance(1)
-      expect(d.prompts).toEqual(blockedUntil === 55 ? [] : [idlePrompt])
+      expect(d.prompts).toEqual(blockedUntil === 60 ? [] : [idlePrompt])
     })
 }
 
@@ -2539,7 +3293,8 @@ test('Otomatik kart turunda yazı girilince özet iptal edilir', automatic, asyn
   d.file = heading + '\nGüncel'
   await finish($, verified())
   await d.clock.advance(60 * MINUTE)
-  expect(d.records().map(r => [r.kind, r.result])).toEqual([['auto-compact', 'started'], ['auto-compact', 'skipped:edit']])
+  expect(d.records().map(r => [r.kind, r.result])).toEqual([['auto-compact', 'started'], ['auto-compact', 'skipped:edit'],
+    ['auto-compact', 'deferred:draft'], ['auto-compact', 'deferred:cold-cache']])
   expect(d.compacts).toEqual([])
 })
 
@@ -2692,7 +3447,7 @@ for (const mode of ['manual', 'limit', 'idle']) {
   }
 }
 
-test('Otomatik hata 60 saniye ve 5 dakika sonra denenir, üçüncüde tek uyarı verir', automatic, async ($, on) => {
+test('Kart turu harcayan ama özetlenemeyen deneme üç kezle sınırlıdır, sonra yanıt bekler', automatic, async ($, on) => {
   const d = engine(on, $)
   const states = sessionChanges(on)
   d.measure(300000)
@@ -2700,26 +3455,105 @@ test('Otomatik hata 60 saniye ve 5 dakika sonra denenir, üçüncüde tek uyarı
   await d.clock.advance(3000)
   for (const [i, delay] of [MINUTE, 5 * MINUTE, 0].entries()) {
     expect(d.prompts).toHaveLength(i + 1)
-    d.status = 'busy'
+    d.status = 'waiting'
     await completeCard($, d, String(i))
     await d.clock.advance(14249)
     expect(d.records().at(-1).result).toBe('started')
     await d.clock.advance(1)
     d.status = 'idle'
-    expect(states.at(-1)?.auto).toMatchObject({ attempts: i + 1, nextAt: delay ? d.clock.now() + delay : null })
+    expect(states.at(-1)?.auto).toMatchObject({ attempts: i + 1, waits: !delay, nextAt: d.clock.now() + (delay || 10 * MINUTE) })
     if (delay) {
       await d.clock.advance(delay - 1)
       expect(d.prompts).toHaveLength(i + 1)
       await d.clock.advance(1)
     }
   }
-  await finish($)
-  await d.clock.advance(60 * MINUTE)
+  await d.clock.advance(30 * MINUTE)
   expect(d.prompts).toHaveLength(3)
-  expect(d.records().map(r => r.result)).toEqual([
-    'started', 'skipped:blocked', 'started', 'skipped:blocked', 'started', 'skipped:blocked', 'auto:gave-up',
-  ])
-  expect(d.toasts).toEqual(['Otomatik özet üç kez yapılamadı. Özetle, devam et ile elle deneyebilirsin.'])
+  expect(d.records().map(r => r.result)).toEqual(['started', 'skipped:blocked', 'started', 'skipped:blocked', 'started', 'skipped:blocked'])
+  expect(d.toasts).toEqual(['Otomatik özet üç kez yapılamadı. Aralıklarla yeniden denenecek. Özetle, devam et ile elle de deneyebilirsin.'])
+  d.measure(300000)
+  await finish($)
+  await d.clock.advance(3000)
+  expect(d.prompts).toHaveLength(4)
+})
+
+test('Süren hata seyrelen aralıklarla denenir, tek uyarı verir ve sonra yanıt bekler', { options: { mode: 'auto', handoffCards: false } }, async ($, on) => {
+  const d = engine(on, $)
+  const states = sessionChanges(on)
+  d.onCompact = async () => { throw Error('network error') }
+  d.measure(300000)
+  // The host's cache stays warm here, so only the retry rules end the attempts.
+  d.u.promptCache = { ttl: '1h', isWarm: true }
+  await start($)
+  const starts = () => d.records().filter(r => r.result === 'started').map(r => Date.parse(r.at))
+  await d.clock.advance(24 * 60 * MINUTE)
+  // Each attempt first retries the same request after 5, 30 and 120 seconds.
+  const inner = 155_000
+  const gaps = starts().slice(1).map((at, i) => at - starts()[i]!)
+  expect(gaps).toEqual([1, 5, 10, 20, 20].map(n => n * MINUTE + inner))
+  expect(states.at(-1)?.auto).toMatchObject({ attempts: 6, waits: true })
+  expect(d.toasts).toHaveLength(1)
+  await finish($)
+  await d.clock.advance(3000)
+  expect(starts()).toHaveLength(7)
+  d.onCompact = undefined
+  await d.clock.advance(5000)
+  expect(d.records().at(-1).result).toBe('compacted:summarizer')
+})
+
+test('Başarısız otomatik özet şeritte mesajdan sonra da kalır, yalnız Gizle kaldırır', { options: { mode: 'auto', handoffCards: false } }, async ($, on) => {
+  const d = engine(on, $)
+  const states = sessionChanges(on)
+  d.measure(300000)
+  d.onCompact = async () => { throw Error('network error') }
+  await start($)
+  const ui = await $.ui.mount(site)
+  await send($, 'devam')
+  await finish($)
+  await d.clock.advance(15 * MINUTE)
+  expect(d.records().at(-1)).toMatchObject({ result: 'failed:compact', error: expect.any(String) })
+  expect(states.at(-1)?.auto?.attempts).toBe(3)
+  const time = () => new Date(states.at(-1)!.auto!.nextAt!).toTimeString().slice(0, 5)
+  const warning = 'Bağlam Otomatik özet yapılamadı, saat ' + time() + ' olunca yeniden denenecek · 300K / 250K · uyarı sınırı geçildi'
+  await ui.redraw()
+  expect(await shown(ui)).toBe(warning)
+  expect((await command($, 'stopover')).text).toContain('saat ' + time() + ' olunca yeniden denenecek')
+  await send($, 'başka bir şey')
+  await finish($)
+  await ui.redraw()
+  expect(await shown(ui)).toBe(warning)
+  await ui.press({ key: 'dismiss' })
+  expect(await shown(ui)).toBe('')
+  // The same crossing keeps failing, which the person has already read and hidden.
+  await d.clock.advance(14 * MINUTE)
+  expect(states.at(-1)?.auto?.attempts).toBe(4)
+  await ui.redraw()
+  expect(await shown(ui)).toBe('')
+  d.onCompact = undefined
+  await d.clock.advance(20 * MINUTE)
+  expect(d.records().at(-1).result).toBe('compacted:summarizer')
+  await ui.redraw()
+  expect(await shown(ui)).not.toContain('yapılamadı')
+  await ui.unmount()
+})
+
+test('Stop kart isteğini düşürürse şerit bekler, sonraki yanıt yeniden dener', automatic, async ($, on) => {
+  const d = engine(on, $)
+  d.drop = stopReason
+  d.measure(300000)
+  await start($)
+  const ui = await $.ui.mount(site)
+  await d.clock.advance(30 * MINUTE)
+  expect(d.records().map(r => r.result)).toEqual(['started', 'skipped:stopped'])
+  expect(d.records().at(-1).error).toContain(stopReason)
+  await ui.redraw()
+  expect(await shown(ui)).toContain('Tur durduruldu, otomatik özet sonraki yanıttan sonra denenecek')
+  d.drop = false
+  await finish($)
+  await d.clock.advance(3000)
+  expect(d.prompts).toHaveLength(1)
+  await ui.unmount()
 })
 
 test('Karttan sonra boşta durumuna geçiş beklenir', async ($, on) => {
@@ -2810,17 +3644,21 @@ test('Üç geçici hata aynı kart ve aynı yedekle yeniden denenir', async ($, 
   expect(d.records().map(r => r.result)).toEqual(['started', 'compacted:summarizer'])
 })
 
-test('Motorun açık ret gerekçesi gösterilir ve tekrar denenmez', automatic, async ($, on) => {
+test('Motorun açık ret gerekçesi bir kez gösterilir, ret kalkınca özetlenir', { options: { mode: 'auto', handoffCards: false } }, async ($, on) => {
   const d = engine(on, $)
+  const result = d.result
   d.measure(300000)
   d.result = { skip: 'PreCompact blocked' }
   await start($)
   await d.clock.advance(3000)
-  await completeCard($, d)
-  await d.clock.advance(90 * MINUTE)
-  expect(d.compacts).toHaveLength(1)
+  expect(d.records().at(-1)).toMatchObject({ result: 'skipped:compact', error: 'PreCompact blocked' })
+  await d.clock.advance(MINUTE)
+  expect(d.compacts).toHaveLength(2)
   expect(d.toasts).toEqual(['Claude Code özeti atladı: PreCompact blocked'])
-  expect(d.records().map(r => r.result)).toEqual(['started', 'skipped:compact'])
+  d.result = result
+  await d.clock.advance(5 * MINUTE)
+  expect(d.compacts).toHaveLength(3)
+  expect(d.records().at(-1).result).toBe('compacted:summarizer')
 })
 
 test('Özet sırasında yazı başarı sonucunu değiştirmez', async ($, on) => {
@@ -2966,13 +3804,16 @@ test('Elle gönderim reddedilirse bildirim verilir ve tekrar kullanıcıya bıra
   expect(d.toasts).toEqual(['Gönderilemedi, tekrar dene.'])
 })
 
-test('Reddedilen otomatik istem yalnız bir kez yeniden gönderilir', automatic, async ($, on) => {
+test('Reddedilen otomatik istem seyrelen aralıklarla yeniden gönderilir', automatic, async ($, on) => {
   const d = engine(on, $)
   d.drop = true
   d.measure(300000)
   await start($)
+  await d.clock.advance(17 * MINUTE)
+  expect(d.records().map(r => r.result)).toEqual(Array(4).fill(['started', 'failed:card-submit']).flat())
+  d.drop = false
   await d.clock.advance(20 * MINUTE)
-  expect(d.records().map(r => r.result)).toEqual(['started', 'failed:card-submit', 'started', 'failed:card-submit'])
+  expect(d.prompts).toEqual([autoPrompt])
 })
 
 test('Not değişmediyse yeniden okunmaz, 4 MiB üzeri ve alt ajan yazısı atlanır', async ($, on) => {
@@ -3236,7 +4077,7 @@ for (const draft of [true, false]) {
     await d.clock.advance(3000)
     await completeCard($, d)
     if (draft) d.draft = 'açık'
-    else d.status = 'busy'
+    else d.status = 'waiting'
     await d.clock.advance(10 * MINUTE - 1)
     expect(d.records().at(-1).result).toBe('started')
     await d.clock.advance(1)
@@ -3896,9 +4737,9 @@ for (const expires of [false, true]) {
     if (expires) d.u.promptCache!.expiresAt = 2000
     else d.u.promptCache!.isWarm = false
     await start($)
-    await d.clock.advance(3000)
+    await d.clock.advance(60 * MINUTE)
     expect(d.prompts).toEqual([])
-    expect(d.records()).toEqual([])
+    expect(d.records().map(r => [r.result, r.tokensBefore])).toEqual([['deferred:cold-cache', 310000]])
     d.measure(311000)
     await finish($)
     await d.clock.advance(3000)
@@ -4716,7 +5557,7 @@ test('Auto iki yedek hatasından sonra doğrulanmış işaretçiyi özete ve hat
 })
 
 for (const previous of [false, true]) {
-  test('Auto yedeksiz özeti atlar ve büyümede bir kez daha dener / eski kart ' + previous, automatic, async ($, on) => {
+  test('Auto yedeksiz özeti atlar ve seyrelen aralıklarla yeniden dener / eski kart ' + previous, automatic, async ($, on) => {
     const d = engine(on, $)
     d.measure(300000)
     d.corrupt = true
@@ -4727,11 +5568,9 @@ for (const previous of [false, true]) {
     expect(d.records().at(-1)).toMatchObject({ result: 'skipped:no-backup', backup: 'none', card: previous ? 'previous' : 'snapshot' })
     expect(d.disk.has(leasePath)).toBe(false)
     await finish($)
-    await d.clock.advance(10 * MINUTE)
+    await d.clock.advance(MINUTE - 1)
     expect(d.records().filter(r => r.result === 'started')).toHaveLength(1)
-    d.measure(310000)
-    await finish($)
-    await d.clock.advance(3000)
+    await d.clock.advance(1)
     expect(d.records().filter(r => r.result === 'started')).toHaveLength(2)
     expect(d.prompts).toEqual([])
     expect(d.toasts).toHaveLength(1)
@@ -4816,7 +5655,7 @@ test('Boşta kalan oturumda aynı kira çakışması tek bildirim verir', idleOp
   d.disk.set(leasePath, lease)
   await d.clock.advance(MINUTE)
   await finish($)
-  await d.clock.settle()
+  await d.clock.advance(MINUTE)
   expect(d.records().filter(r => r.result === 'skipped:other-process')).toHaveLength(2)
   expect(d.prompts).toEqual([])
   expect(d.toasts).toHaveLength(1)
@@ -4949,19 +5788,18 @@ test('Oturum hatasında yalnız yapılandırılmış mutlak nota Write engelleni
   expect((await write($, 'x', '/other/shared.md')).deny).toBeUndefined()
 })
 
-test('Yedek kaybında büyüme kart sonundan ölçülür', automatic, async ($, on) => {
+test('Kart turundan sonra yedek kaybolursa Auto bir dakika sonra yeniden dener', automatic, async ($, on) => {
   const d = engine(on, $)
   const states = sessionChanges(on)
   d.measure(300000)
   await start($)
   await d.clock.advance(3000)
-  d.measure(320000)
   d.corrupt = true
   await completeCardWithoutEdit($, d)
-  expect(states.at(-1)?.auto?.retryAtTokens).toBe(330000)
-  await finish($)
-  await d.clock.advance(3000)
-  expect(d.prompts).toHaveLength(1)
+  expect(states.at(-1)?.auto).toMatchObject({ attempts: 1, nextAt: d.clock.now() + MINUTE })
+  d.corrupt = false
+  await d.clock.advance(MINUTE)
+  expect(d.prompts).toHaveLength(2)
 })
 
 test('Otomatik deneme kesilince yedek bildirimi aynı eşikte tekrarlanmaz', automatic, async ($, on) => {

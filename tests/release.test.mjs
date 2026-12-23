@@ -10,7 +10,7 @@ test('version matches across README, manifests and marketplace', () => {
   const relay = JSON.parse(read('relay/.claude-plugin/plugin.json'))
   const readme = read('README.md')
   assert.equal(name, 'stopover')
-  assert.equal(version, '2.0.2')
+  assert.equal(version, '2.0.3')
   assert.equal(relay.name, 'stopover-relay')
   assert.equal(relay.version, version)
   assert.equal(relay.types, './types/index.d.ts')
@@ -34,6 +34,14 @@ test('version matches across README, manifests and marketplace', () => {
   })
   assert.equal(userConfig.mode.description, "Manual leaves compaction to Claude Code or you. Auto also compacts at the alert limit or after a long idle period.")
   assert.deepEqual(userConfig.mode.options, ['manual', 'auto'])
+})
+
+test('every result the hooks can write has a row in the outcome table', () => {
+  const codes = text => new Set([...text.matchAll(/'((?:skipped|failed|saved|waiting|compacted):[a-z-]+|cleared|compacted)'/g)].map(m => m[1]))
+  const table = read('hooks/register.test.tsx').split('const outcomes: ')[1].split('\n}\n')[0]
+  const written = codes(read('hooks/register.tsx'))
+  written.delete('failed:card') // A prefix that the code compares with.
+  assert.deepEqual([...written].filter(code => !codes(table).has(code)), [])
 })
 
 test('design doc uses the generic note path and the repo has no personal leftovers', () => {

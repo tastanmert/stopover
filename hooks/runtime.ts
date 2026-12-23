@@ -29,6 +29,8 @@ export type Attempt = {
   card?: 'verified' | 'previous' | 'snapshot'
   turnStarted?: boolean
   capture?: Capture
+  error?: string
+  watch?: Timer
 }
 export type Card = Job & {
   path: string
@@ -80,9 +82,17 @@ export type Stopover = {
   recent?: { expiresAt: number; rows: Promise<string> }
   nextSweep?: number
   sweeping?: Set<string>
-  engineCompactions: number
-  tools: number
+  engineCompactions: Set<object>
+  tools: Set<object>
+  // Session status also counts background agents, so follow the main turn itself.
+  mainTurn?: 'running' | 'ended'
+  step?: { turnId: string; done: number; total?: number }
+  inTurn?: Attempt
+  lowered?: { previous: string | undefined }
+  deferred?: string
   autoTimer?: Timer
+  // Looks at the session again. Unlike autoTimer, it is not an attempt that a person can interrupt.
+  lookTimer?: Timer
   idleTimer?: Timer
   handoff?: { targetId?: string; waiting?: boolean; attempt: Attempt; reminder: string; requestedAt: number; timer: Timer }
   preparing?: Attempt
@@ -106,5 +116,5 @@ export function createStopover(config: Settings): Stopover {
   const owner = (pid ? pid + '-' : '') + Math.random().toString(36).slice(2)
   return { owner, config, pendingReminders: new Set(), readingReminders: new Set(),
     unclearedReminders: new Set(), deliveringReminders: new Set(),
-    language: config.language === 'tr' ? 'tr' : 'en', generation: 0, sessionGeneration: 0, engineCompactions: 0, tools: 0 }
+    language: config.language === 'tr' ? 'tr' : 'en', generation: 0, sessionGeneration: 0, engineCompactions: new Set(), tools: new Set() }
 }

@@ -80,6 +80,75 @@ export function desktopFallback(status: SessionState['status'] | undefined, erro
     /compaction here runs inside a turn|Desktop compaction unavailable/i.test(String(error))
 }
 
+// Claude Code can refuse every plugin prompt and command for a while. A Stop holds until someone sends input.
+export function hostHold(error: unknown) {
+  const text = String(error)
+  if (/session was stopped and nobody has sent input since/i.test(text)) return 'stopped' as const
+  if (/session is waiting for auto mode/i.test(text)) return 'waiting' as const
+}
+
+// Mask before cutting so that a secret split by the limit cannot survive.
+export function errorSummary(error: unknown) {
+  return limit(redact(String(error)).replace(/\s+/g, ' ').trim(), 300, '…')
+}
+
+// What brings Auto back after a result while the context is still past the limit:
+// done: compacted, or this session is gone. engine: Claude Code's own compaction, which reports its end.
+// answer: the next answer. input: the person is active, so a short pause. wait: no request was made, so it does not count.
+// backoff: a failed attempt. Anything not listed counts as one, so a new result can never leave Auto without a next step.
+export type Retry = 'done' | 'engine' | 'answer' | 'input' | 'wait' | 'backoff'
+const retries: Record<string, Retry> = {
+  'skipped:session-changed': 'done', 'skipped:engine-compacted': 'engine',
+  'skipped:stopped': 'answer', 'skipped:cold-cache': 'answer',
+  'skipped:edit': 'input', 'skipped:user-turn': 'input', 'skipped:interrupted': 'input', 'skipped:replaced': 'input',
+  'skipped:blocked': 'wait', 'skipped:command': 'wait', 'skipped:host-wait': 'wait', 'skipped:other-process': 'wait',
+}
+
+export function retryKind(result: string): Retry {
+  return retries[result] ?? (/^(?:compacted|saved)(?::|$)/.test(result) ? 'done' : 'backoff')
+}
+
+export function retryDelay(kind: Retry, attempts: number, repeated: boolean) {
+  if (kind === 'backoff') return [1, 5, 10, 20][Math.min(Math.max(attempts, 1), 4) - 1]! * MINUTE
+  return (repeated ? 5 : 1) * MINUTE
+}
+
+// Timed retries end here. A summary that keeps failing, or a note turn that leads to none, must not repeat for hours.
+export function retriesSpent(attempts: number, turnStarted = false) {
+  return attempts >= (turnStarted ? 3 : 6)
+}
+
+export function waitsForAnswer(auto: StopoverSession['auto']) {
+  return !!auto?.last && (auto.nextAt === null || !!auto.waits)
+}
+
+// Says why a crossing is still not compacted and what Auto waits for.
+export function autoAlert(s: Settings, context: StopoverSession, language: Language) {
+  const { auto } = context
+  if (s.mode !== 'auto' || !auto) return null
+  const t = messages[language]
+  if (auto.nextAt === null && auto.last?.endsWith(':skipped:stopped')) return t.stoppedRow
+  if (auto.attempts < 3) return null
+  return auto.nextAt === null || waitsForAnswer(auto) ? t.failedRow : t.retryRow(new Date(auto.nextAt).toTimeString().slice(0, 5))
+}
+
+export type RunningAgent = { id: string; description: string; type: string; name?: string }
+
+// Agents outlive a compaction, but the summary has to know that their results are still on the way.
+export function agentNote(agents: readonly RunningAgent[]) {
+  if (!agents.length) return ''
+  const line = (text: string) => limit(redact(text).replace(/\s+/g, ' ').trim(), 120, '…')
+  return 'These background agents are still running and their results arrive after this summary. ' +
+    'List each one as open work with its id, and do not start it again:\n' +
+    agents.slice(0, 20).map(a => '- ' + line(a.description) + ' (' + line(a.type) + ', id ' + a.id +
+      (a.name ? ', name ' + line(a.name) : '') + ')').join('\n')
+}
+
+// The share of the window that puts Claude Code's own limit just below the current context.
+export function compactPercent(count: number, window: number) {
+  return Math.min(99, Math.max(1, Math.floor(count / window * 100) - 2))
+}
+
 export function coldCache(u: SessionUsage, now: number) {
   const cache = u.promptCache
   return cache?.isWarm === false || (cache?.expiresAt !== undefined && cache.expiresAt < now)

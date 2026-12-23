@@ -2,7 +2,8 @@ import { expect, test } from 'claude-code/testing'
 import type { SessionUsage } from 'claude-code'
 import { messages } from './i18n'
 import { cardHeading, checked, initial, desktopFallback, detectLanguage, verifyCard, cardWindow, changes, foreignParts, previewEdit, sections, HANDOFF_READY, cacheReadRate, maxThreshold, meter, MINUTE, mismatch,
-  parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold, toolEvidence } from './logic'
+  parseSnapshot, recheckCard, settings, snapshotMarkdown, threshold, toolEvidence, errorSummary, hostHold,
+  agentNote, autoAlert, compactPercent, retriesSpent, retryDelay, retryKind, waitsForAnswer } from './logic'
 
 const usage = (tokens: number, minutes = 60): SessionUsage => ({
   startedAt: 0, rateLimits: [], context: { tokens, window: 1000000 },
@@ -796,4 +797,66 @@ test('200 KiB tekrarlı tırnak ve eşittir işaretleri süreyi aşmaz', () => {
     parseSnapshot(row)
     expect(Date.now() - start).toBeLessThan(1000)
   }
+})
+
+test('Günlükteki hata tek satırdır, maskelenir ve kısalır', () => {
+  const stopped = 'HooksError: stopover: $.command.run: the session was stopped and nobody has sent input since'
+  expect(errorSummary(stopped)).toBe(stopped)
+  expect(errorSummary(Error('a\r\n  b\tc'))).toBe('Error: a b c')
+  expect(errorSummary(undefined)).toBe('undefined')
+  const secret = 'ghp_' + 'aB3d'.repeat(9)
+  expect(errorSummary('git push ' + secret + ' reddedildi')).toBe('git push [redacted] reddedildi')
+  // The cut must not leave the first half of a secret behind.
+  const cut = errorSummary('x'.repeat(280) + ' ' + secret)
+  expect(cut).not.toContain('ghp_')
+  expect(errorSummary('y'.repeat(1000))).toBe('y'.repeat(299) + '…')
+})
+
+test('Motorun iki eklenti engeli kendi gerekçesiyle tanınır', () => {
+  expect(hostHold(Error('$.command.run: the session was stopped and nobody has sent input since'))).toBe('stopped')
+  expect(hostHold(Error('$.command.run: the session is waiting for auto mode'))).toBe('waiting')
+  for (const other of [undefined, 'blocked', 'the run was stopped', Error('compaction here runs inside a turn')]) expect(hostHold(other)).toBe(undefined)
+})
+
+test('Tanınmayan sonuç da yeniden denenir, aralık seyrelir ve sonunda yanıt beklenir', () => {
+  expect(retryKind('failed:yeni')).toBe('backoff')
+  expect(retryKind('skipped:yeni')).toBe('backoff')
+  expect(['compacted', 'compacted:in-turn', 'saved:engine-compacted'].map(retryKind)).toEqual(['done', 'done', 'done'])
+  expect([0, 1, 2, 3, 4, 9].map(n => retryDelay('backoff', n, false) / MINUTE)).toEqual([1, 1, 5, 10, 20, 20])
+  expect([false, true].map(again => retryDelay('wait', 7, again) / MINUTE)).toEqual([1, 5])
+  expect([2, 3, 5, 6].map(n => [retriesSpent(n), retriesSpent(n, true)])).toEqual([[false, false], [false, true], [false, true], [true, true]])
+  // A session saved by 2.0.2 has given up with nextAt null. The next answer brings it back.
+  expect(waitsForAnswer({ attempts: 3, nextAt: null, last: 'limit:failed:command' })).toBe(true)
+  expect(waitsForAnswer({ attempts: 6, nextAt: 5, waits: true, last: 'limit:failed:command' })).toBe(true)
+  expect(waitsForAnswer({ attempts: 2, nextAt: 5, last: 'limit:failed:command' })).toBe(false)
+  expect(waitsForAnswer(null)).toBe(false)
+})
+
+test('Şerit uyarısı neyin beklendiğini söyler', () => {
+  const auto = settings({ mode: 'auto' })
+  const row = (value: typeof initial.auto, s = auto) => autoAlert(s, { ...initial, auto: value }, 'tr')
+  const nextAt = new Date(2026, 11, 23, 14, 5).getTime()
+  expect(row({ attempts: 2, nextAt, last: 'limit:failed:compact' })).toBeNull()
+  expect(row({ attempts: 3, nextAt, last: 'limit:failed:compact' })).toBe('Otomatik özet yapılamadı, saat 14:05 olunca yeniden denenecek')
+  expect(row({ attempts: 6, nextAt, waits: true, last: 'limit:failed:compact' })).toBe('Otomatik özet yapılamadı, sonraki yanıttan sonra yeniden denenecek')
+  expect(row({ attempts: 0, nextAt: null, last: 'limit:skipped:stopped' })).toContain('Tur durduruldu')
+  expect(row({ attempts: 3, nextAt, last: 'limit:failed:compact' }, settings({ mode: 'manual' }))).toBeNull()
+})
+
+test('Çalışan ajan notu tek satırlı, sınırlı ve maskelidir', () => {
+  expect(agentNote([])).toBe('')
+  const secret = 'ghp_' + 'aB3d'.repeat(9)
+  const note = agentNote([{ id: 'a1', type: 'Explore', description: 'tara\n' + secret + ' ' + 'x'.repeat(300) }])
+  expect(note.split('\n')).toHaveLength(2)
+  expect(note).not.toContain('ghp_')
+  expect(note.split('\n')[1]!.length).toBeLessThan(160)
+  expect(agentNote(Array.from({ length: 30 }, (_, i) => ({ id: 'a' + i, type: 't', description: 'd' }))).split('\n')).toHaveLength(21)
+})
+
+test('Motor sınırı oranı bağlamın hemen altındadır', () => {
+  expect(compactPercent(500000, 1000000)).toBe(48)
+  expect(compactPercent(60000, 1000000)).toBe(4)
+  expect(compactPercent(1000, 1000000)).toBe(1)
+  expect(compactPercent(1200000, 1000000)).toBe(99)
+  for (let n = 60000; n < 1000000; n += 7919) expect(compactPercent(n, 1000000) * 10000).toBeLessThan(n)
 })

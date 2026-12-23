@@ -1,4 +1,4 @@
-# Stopover 2.0.2
+# Stopover 2.0.3
 
 ## User actions
 
@@ -17,18 +17,21 @@ With cards off, check for `handoffFile` or a Markdown file under `notes/` at the
 
 ## Automatic notes and compaction
 
-Evaluate Auto at session start or load, on switching to Auto and after main turns. Ignore subagent and card turns. Schedule one timer.
+Evaluate Auto at session start or load, on switching to Auto, after main turns and between the steps of a main turn. Ignore subagent and card turns. Schedule one timer.
 
 | Trigger | Condition | Initial wait |
 | --- | --- | --- |
-| `limit` | At or above the effective limit after an answer or initialization | 3 seconds |
+| `limit` | At or above the effective limit after an answer or initialization | 3 seconds, or 1 minute after an API error |
+| `limit` | At or above the effective limit after the tools of a step, cards off | None. The engine compacts before its next request. |
 | `idle` | At least 200K tokens and halfway from base to limit, below the limit | 45 minutes from the last model response |
 
 Pause Auto while waiting for a post-compaction measurement. Require a warm cache before the first answer after startup or load. Check for an explicitly cold or expired cache when scheduling, before launching and immediately before submitting. Refresh the window and engine limit before starting. Cap Auto and fixed limits at `engineAt - 40000`, or 60% of the window if the engine limit is unknown. Auto also caps the limit at 500K. If the base is measured and the [calculated floor](design.md#internal-constants) cannot fit, leave compaction to Claude Code and notify the user once per session. Fixed limits keep a floor of `max(60000, lastCompactAfter + 40000)`. Leave a fixed-limit job to the engine if its floor exceeds the engine limit.
 
-Cancel the wait on typing, human submission or a new main turn. Require idle status, an empty composer and no running tool. Background shells block only handoff. Retry temporary blocks twice at five-minute intervals. After the card turn, poll a busy session after delays of 250 ms, 1 second, 3 seconds and 10 seconds.
+Cancel the wait on typing, human submission or a new main turn. Require an ended main turn, an empty composer and no running main tool. A background agent does not block an automatic job. Include running agents and their IDs in the summary instructions. Background shells block only handoff. Check temporary blocks every five minutes while the cache is warm. After the card turn, poll a busy session after delays of 250 ms, 1 second, 3 seconds and 10 seconds.
 
-Persist `auto` as `{ attempts, nextAt, last, retryAtTokens?, noBackupNotified? }` or null. After `skipped:no-backup`, notify once and retry on a new crossing or after 10K tokens of growth from the measurement at the skip. Retry failed jobs after one minute and five minutes. Stop at three failures with one notice. Retry a dropped automatic submission once after a minute. Ask the user to retry a dropped manual submission. Interruptions cost no attempt. Back off for one minute, then five, with at least ten minutes after an interrupted card turn. Reset on successful compaction, `/clear`, a new session or a drop below the trigger's minimum.
+During a turn, lower the engine's own limit with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in the current process after the last tool result, and restore it when `session.compact` arrives, at the next step or when the turn ends. Never end the turn and never write settings. Require Auto mode, disabled cards, enabled engine auto-compaction, an empty composer and a saved backup. A skip or failure must leave the turn running.
+
+Past the limit, each result must end in a compaction, an armed timer or a named event that schedules the next attempt. The [retry table](design.md#retries) lists every result. Persist `auto` as `{ attempts, nextAt, waits?, last, noBackupNotified? }` or null. Retry failures after 1, 5, 10 and then every 20 minutes with one notice at the third. After six failures, or three that spent a card turn, require an answer before each further attempt. Show the next attempt in the context row and `/stopover` from the third failure on. Only Hide, a retry in progress or a reset removes that warning; a regular message does not. After a Stop the engine refuses plugin commands and prompts until someone sends input. Record `skipped:stopped`, cost no attempt, set no timer and retry after the next answer. Treat a state saved by 2.0.2 with `nextAt: null` the same way. Ask the user to retry a dropped manual submission. Interruptions cost no attempt. Back off for one minute, then five, with at least ten minutes after an interrupted card turn. Reset on successful compaction, `/clear`, a new session or a drop below the trigger's minimum.
 
 ## Card and session boundaries
 
@@ -40,8 +43,8 @@ Note checks and card turns apply only when cards are enabled.
 - Create an empty session heading with a version check only for missing notes. Remove an unused placeholder only if its version still matches. Reject Write on the target note. Deny a predictable Edit or MultiEdit that would overwrite another section. For changes observed after a call, preserve the pre-turn note and warn on the next message. Never restore the shared file automatically.
 - Prefer the session ID prefix for unchanged sections, followed by the last verified key and then other owned keys. At 95% full, skip the card turn for compaction. Without a card, compact from the snapshot. If it fails, try masked session messages, then a transcript pointer. Auto requires a verified update or a backup.
 - Reuse the last answer's verified update for Auto or cold-cache handoff. Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Recheck the unique matching heading and block before every `/clear`. If verification fails, leave the session open. Preserve the paths and any owned card for ten minutes, including after `failed:clear`. Bind only when the source session clears into a different ID. Cancel on resume or fork.
-- Retry transient compaction errors after 5 seconds, 30 seconds and 2 minutes without another card turn. Stop polling for a free session after ten minutes. Show a skip reason and stop. Requeue an expired desktop marker once. Record success if Claude finishes while the user types.
-- Forward engine `auto` and unmarked `manual` events unchanged after waiting up to 5 seconds for the backup. Include setup in that wait. Forward even if setup or the backup fails. A refused timer ends the wait immediately. Skip precomputation and subagents.
+- Retry transient compaction errors after 5 seconds, 30 seconds and 2 minutes without another card turn. Stop polling for a free session after ten minutes. Show a skip reason once and retry with backoff. Requeue an expired desktop marker once. Record success if Claude finishes while the user types.
+- Forward engine `auto` and unmarked `manual` events unchanged, unless Stopover asked for them during a turn, after waiting up to 5 seconds for the backup. Include setup in that wait. Forward even if setup or the backup fails. A refused timer ends the wait immediately. Skip precomputation and subagents.
 - Discard transcript and live message reads that finish after forwarding. On timeout or timer refusal, start an independent backup from available event messages. Allow a late home directory lookup. Keep the known transcript path if the read stalls and the message backup fails. Use the first verified backup and ignore later results. After success, allow up to 5 more seconds for a pending backup. Omit later backups from the reminder.
 - Verify snapshots by reading them back. Run one cleanup scan at a time in the background. Check for pending or restored reminders before removing a file. Protect new files. On the daily scan, remove regular `leases/<session>.json` files more than 24 hours past expiry using `ifVersion`. For malformed leases use the modification time. Skip symlinks and active local leases.
 - Mask cookie headers and curl cookie options. Handle escaped quotes in password flags and recognize secret fields such as `access_token_prod`. Include versioned Discord webhook URLs. Preserve token counts and keyboard settings.
@@ -50,7 +53,7 @@ Note checks and card turns apply only when cards are enabled.
 
 ## Log results
 
-Group entries by `attempt` and ignore malformed JSON lines. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript`, `messages` or `pointer`, or `none` if all failed or the backup timed out. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
+Group entries by `attempt` and ignore malformed JSON lines. When an exception, a skip or a dropped prompt ends an attempt, add `error`: masked first, then collapsed to one line and cut to 300 characters. Each attempt records `started` with its kind and initial token count before any snapshot or model turn. Record one outcome per attempt. For `compacted:summarizer` include a `card` field with `verified`, `previous` or `snapshot`. The `backup` field records the source as `transcript`, `messages` or `pointer`, or `none` if all failed or the backup timed out. Intermediate events do not close an attempt. Successful compactions keep `tokensAfter` from the compaction result and add `contextAfter` on the first available measurement after a main-model response.
 
 | Result | Meaning |
 | --- | --- |
@@ -66,6 +69,7 @@ Group entries by `attempt` and ignore malformed JSON lines. Each attempt records
 | `skipped:handoff-not-cleared` | The start event was missing or did not confirm a valid handoff. |
 | `failed:preparation` | The job could not start. |
 | `saved:unchanged` | The note-only job found the previous section unchanged. |
+| `compacted:in-turn` | The engine compacted at Auto's request between two steps of a turn. |
 | `compacted:by-other` | Another compaction completed while the summary was pending. |
 | `compacted:detected` | Context dropped below 60% of the original count before a retry. |
 | `failed:card-submit`, `failed:note` | Prompt submission or note-only verification failed. |
@@ -76,7 +80,11 @@ Group entries by `attempt` and ignore malformed JSON lines. Each attempt records
 | `skipped:other-process` | Another process holds the lease or Stopover could not confirm ownership after the version changed. |
 | `skipped:lease-error` | A storage error prevented Auto from acquiring a lease or stopped a manual or automatic job during a lease check or renewal. Only an acquisition error lets a manual job proceed without a lease. A renewal failure during compaction or `/clear` preserves the result of that call. |
 | `skipped:no-backup` | Auto could not save a backup or verify a new card. |
-| `skipped:interrupted` | The card turn was interrupted. |
-| `auto:gave-up` | The crossing reached three failed attempts. |
+| `skipped:interrupted` | The card turn, or a turn that was about to compact, was interrupted. |
+| `skipped:engine-declined` | The engine sent its next request without compacting. |
+| `skipped:host-wait` | The engine is not accepting plugin requests yet because the session waits for auto mode. |
+| `skipped:stopped` | The engine refused the command or prompt because the turn was stopped and nobody has sent input since. |
+| `deferred:…` | Past the limit, but Auto waits. Logged once for each new reason and outside any attempt. |
+| `auto:gave-up` | Written by 2.0.2 and earlier after three failures. |
 | `failed:compact`, `failed:command`, `failed:timeout` | The summary or desktop command failed, or the queue expired. |
 | `failed:clear`, `failed:reminder` | The session could not be cleared or the new session could not store its reminder. |

@@ -3,9 +3,11 @@ export type Language = 'tr' | 'en'
 function activity(labels: {
   note: string; autoNote: string; autoCompact: string; official: string; auto: string; compacted: string; cleared: string
   skipped: string; busy: string; changed: string; notCleared: string; engine: string
-  failed: string; noteFailed: string; unchanged: string
+  failed: string; noteFailed: string; unchanged: string; deferred?: string
 }) {
   return (kind: unknown, result: string) => {
+    if (result.startsWith('deferred:')) return labels.deferred
+    if (kind === 'auto-compact' && result === 'compacted:in-turn') return labels.auto
     if (kind === 'auto-compact' && result === 'compacted:summarizer') return labels.autoCompact
     if (kind === 'auto-note' && (result === 'saved:note' || result === 'saved:fresh-card')) return labels.autoNote
     if (result === 'saved:unchanged') return labels.unchanged
@@ -68,7 +70,12 @@ export const messages = {
     leaseError: 'Stopover oturum kilidine erişemedi. İşlem durdu. Elle tekrar deneyebilirsin.',
     otherProcess: 'Stopover bu oturum için başka bir pencerede çalışıyor.',
     noBackup: 'Not ve yedek kaydedilemedi. Stopover sohbeti özetlemedi. Claude Code kendi sınırına ulaştığında özetleyecek.',
-    gaveUp: 'Otomatik özet üç kez yapılamadı. Özetle, devam et ile elle deneyebilirsin.',
+    gaveUp: 'Otomatik özet üç kez yapılamadı. Aralıklarla yeniden denenecek. Özetle, devam et ile elle de deneyebilirsin.',
+    retryRow: (time: string) => 'Otomatik özet yapılamadı, saat ' + time + ' olunca yeniden denenecek',
+    failedRow: 'Otomatik özet yapılamadı, sonraki yanıttan sonra yeniden denenecek',
+    hostWait: 'Claude Code şu an eklenti isteği kabul etmiyor. Birazdan tekrar dene.',
+    stoppedRow: 'Tur durduruldu, otomatik özet sonraki yanıttan sonra denenecek',
+    stopped: 'Tur durduruldu. Claude Code yeni bir mesaj gelene kadar eklentinin özetlemesine izin vermiyor. Mesaj gönder ya da /compact yaz.',
     submitFailed: 'Gönderilemedi, tekrar dene.',
     skipped: (reason: string) => 'Claude Code özeti atladı: ' + reason,
     engineDone: 'Claude Code bu arada sohbeti kendisi özetledi.',
@@ -87,7 +94,7 @@ export const messages = {
       compacted: 'not alındı, özetlendi', cleared: 'not alındı, yeni oturum açıldı',
       skipped: 'yapılmadı', busy: 'yapılmadı, Claude çalışıyordu', changed: 'yapılmadı, oturum değişti',
       notCleared: 'yeni oturum açılmadı', engine: 'yapılmadı, Claude Code özetledi',
-      failed: 'hata oldu', noteFailed: 'not alınamadı', unchanged: 'not değişmedi',
+      failed: 'hata oldu', noteFailed: 'not alınamadı', unchanged: 'not değişmedi', deferred: 'ertelendi',
     }),
     brief: activity({
       autoNote: 'oto not', autoCompact: 'oto not + özet',
@@ -145,7 +152,12 @@ export const messages = {
     leaseError: 'Stopover couldn’t access the session lease and stopped. You can retry manually.',
     otherProcess: 'Stopover is already working on this session in another window.',
     noBackup: 'Stopover couldn’t save a note or backup, so it skipped compaction. Claude Code will compact at its own limit.',
-    gaveUp: 'Auto compaction failed three times. Use Compact & continue to try again.',
+    gaveUp: 'Auto compaction failed three times. It will keep trying at longer intervals. You can also use Compact & continue.',
+    retryRow: (time: string) => 'Auto compaction failed, next try at ' + time,
+    failedRow: 'Auto compaction failed, next try after the next answer',
+    hostWait: 'Claude Code is not accepting plugin requests right now. Try again shortly.',
+    stoppedRow: 'Turn stopped, auto compaction will try again after the next answer',
+    stopped: 'The turn was stopped. Claude Code blocks plugin compaction until you send a message. Send one or type /compact.',
     submitFailed: 'Could not send the request. Try again.',
     skipped: (reason: string) => 'Claude Code skipped compaction: ' + reason,
     engineDone: 'Claude Code compacted the conversation in the meantime.',
@@ -164,7 +176,7 @@ export const messages = {
       compacted: 'note saved, compacted', cleared: 'note saved, fresh session',
       skipped: 'not done', busy: 'not done, Claude was working', changed: 'not done, session changed',
       notCleared: 'fresh session did not start', engine: 'not done, Claude Code compacted',
-      failed: 'failed', noteFailed: 'note failed', unchanged: 'note unchanged',
+      failed: 'failed', noteFailed: 'note failed', unchanged: 'note unchanged', deferred: 'postponed',
     }),
     brief: activity({
       autoNote: 'auto note', autoCompact: 'auto note + compact',

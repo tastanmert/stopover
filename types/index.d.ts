@@ -2,7 +2,8 @@ export type StopoverSession = {
   cardKeys: string[]
   lastVerifiedKey?: string
   afterCompact: boolean
-  auto: { noBackupNotified?: boolean; retryAtTokens?: number; attempts: number; nextAt: number | null; last: string | null } | null
+  // nextAt null, or waits, means that the next answer comes first.
+  auto: { noBackupNotified?: boolean; attempts: number; nextAt: number | null; waits?: boolean; last: string | null } | null
   cardInterruptedAt?: number
   lastCompactAfter: number
   firstContext?: number

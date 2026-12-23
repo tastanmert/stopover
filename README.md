@@ -1,4 +1,4 @@
-# Stopover 2.0.2
+# Stopover 2.0.3
 
 <img src=".claude-plugin/icon.png" width="88" alt="">
 
@@ -87,15 +87,21 @@ The automatic limit uses the session's base context and how fast it grows per mo
 - At or above the alert limit, Stopover waits three seconds after Claude finishes an answer. If cards are enabled and the answer already updated your section, Stopover uses it without another model turn.
 - Below the limit, Stopover waits 45 minutes from the last model response. Context must reach both 200K and the midpoint between the base and the limit. If your computer sleeps, Claude Code may compact first.
 
-Stopover checks the timers when you open or load a session and when you switch to Auto. Typing or starting a turn cancels the wait. Claude must be idle with an empty prompt box and no active tool calls. Background shells only block **Start fresh**.
+Stopover checks the timers when you open or load a session and when you switch to Auto. Typing or starting a turn cancels the wait. The main turn must have ended, with an empty prompt box and no active tool calls. Background agents keep running through a compaction and report afterwards. Stopover names them in the summary request. Background shells only block **Start fresh**.
 
-After a failed automatic attempt, Stopover waits a minute before trying again. A second failure extends the wait to five minutes. After three failures it suggests **Compact & continue**. A rejected prompt gets one retry. If Claude Code explicitly skips compaction, Stopover shows the reason and stops retrying. Cancelling a card turn costs no attempt and pauses new automatic card turns for ten minutes.
+A long turn can pass the limit well before it ends. With cards off, Auto then has Claude Code compact between two steps of that turn, the way it does at its own limit. The turn, its task list and its agents carry on, and nothing is sent in your name. To do this, Stopover sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` for its own Claude Code process just before the check and puts your value back as the summary starts. Your settings files stay as they are. If a hook refuses the summary or it fails, the turn continues and Auto tries again later. With cards on, Auto waits for the turn to end, because a note needs a turn of its own.
+
+After a failed automatic attempt, Stopover tries again after 1, 5, 10 and then every 20 minutes. This covers errors, a summary that a hook refused, a rejected prompt and a missing backup. At the third failure it shows one notice and keeps a warning with the next time in the context row until you hide it or compaction succeeds. After six failures it waits for your next answer before each further attempt. With cards on, three attempts that used a note turn are enough for that. If the session is busy, another window holds it or the prompt box has a draft, Stopover looks again every few minutes without counting a failure. Cancelling a card turn costs no attempt and pauses new automatic card turns for ten minutes.
+
+Whenever the context is past the limit and Auto has to wait, the log says why with one `deferred:…` line for each new reason.
+
+Claude Code refuses plugin commands after you stop a turn until you send something. Stopover doesn't count that as a failure. The context row says Auto is waiting, and it tries again after the next answer. To compact right away, type `/compact`.
 
 With cards enabled, Stopover skips the note request at 95% of the context window. It uses your last section if it can verify it on disk.
 
 If Stopover can’t save a transcript snapshot or the last 32 messages, it tries to save a pointer to the original JSONL file. The pointer records the file path and the byte count at the time of capture. Read the first N bytes to recover the conversation up to that point.
 
-Auto skips compaction if Stopover can’t save a backup and has no verified card update from the last answer. It leaves the conversation open without requesting a card. Stopover warns you once per threshold crossing. Auto tries again at the next crossing or when context grows by 10K tokens from the point it stopped. Claude Code can still compact at its own limit. You can request compaction manually even if all backups fail.
+Auto skips compaction if Stopover can’t save a backup and has no verified card update from the last answer. It leaves the conversation open without requesting a card. Stopover warns you once per threshold crossing and tries again at the intervals above. Claude Code can still compact at its own limit. You can request compaction manually even if all backups fail.
 
 To keep **Settings** visible below the limit, set `meter` to `always` in `/config`.
 
@@ -164,7 +170,7 @@ Stopover masks common credentials, including API keys from Anthropic, OpenAI, Gi
 
 Stopover keeps all snapshots from the last 24 hours and up to five older snapshots per session. It keeps `note-before` copies for 14 days outside that count. Background cleanup removes backups older than 14 days unless a reminder or pending handoff still needs them.
 
-The `attempt` field links entries for one operation. Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` for the three-second wait and `idle` for the 45-minute wait.
+The `attempt` field links entries for one operation. Automatic attempts use kind `auto-compact`. The `trigger` field is `limit` past the alert limit and `idle` for the 45-minute wait. When an error ended the attempt, `error` holds its message with credentials masked, cut to 300 characters.
 
 | Result | Meaning |
 | --- | --- |
@@ -175,6 +181,7 @@ The `attempt` field links entries for one operation. Automatic attempts use kind
 | `saved:engine-compacted` | Claude Code already compacted the conversation, so Stopover kept the verified note and skipped a second summary. |
 | `card:reused` | Auto or handoff used the section updated during the last answer. |
 | `compacted:summarizer` | Claude Code compacted. The `card` field records `verified`, `previous` or `snapshot`. |
+| `compacted:in-turn` | Claude Code compacted at Auto's request between two steps of a running turn. |
 | `compacted:by-other` | Another summary finished while Stopover was waiting. |
 | `compacted:detected` | Context size dropped below 60% of its original size, so Stopover skipped the retry. |
 | `cleared` | Handoff finished and the session was cleared. |
@@ -185,11 +192,15 @@ The `attempt` field links entries for one operation. Automatic attempts use kind
 | `skipped:other-process` | Another process holds the session lease or the lease changed during the job. |
 | `skipped:lease-error` | Auto couldn’t acquire the lease, or a job couldn’t check or renew its lease. |
 | `skipped:no-backup` | Auto had no verified update or usable backup. The conversation stayed open. |
+| `skipped:stopped` | You stopped the turn, so Claude Code refused the request. Auto tries again after the next answer. |
+| `skipped:compact` | A hook or Claude Code refused the summary. `error` holds the reason. Auto tries again later. |
+| `deferred:…` | The context is past the limit but Auto has to wait, for example for a draft (`draft`), a busy session (`busy`), a cold cache (`cold-cache`) or your next message after a Stop (`stopped`). |
+| `auto:gave-up` | In 2.0.2 and earlier, Auto stopped after three failures. |
 | `skipped:…` | Stopover stood down, for example because you were typing or the session was busy. |
 
 ## Limitations
 
-- The session lease covers one machine and one Claude Code configuration directory. A manual command can run without a lease only if a storage error prevents acquisition. Auto stops in that case. Once Stopover holds a lease, a storage error during a check or renewal stops even a manual job with `skipped:lease-error`. If compaction or `/clear` is already underway, Stopover still records the result.
+- The session lease covers one machine and one Claude Code configuration directory. A manual command can run without a lease only if a storage error prevents acquisition. Auto waits and tries again in that case. Once Stopover holds a lease, a storage error during a check or renewal stops even a manual job with `skipped:lease-error`. If compaction or `/clear` is already underway, Stopover still records the result.
 - Version checks coordinate conditional writes and removals within Claude Code. An editor or iCloud can still change the note between a check and a removal.
 - Stopover leaves existing blank files alone. If Edit can’t fill an empty file, add a heading to the note and try again.
 - A transcript pointer depends on the original JSONL file staying intact at the recorded path. If the file disappears or shrinks before compaction, Stopover tries to save a new backup.
@@ -229,6 +240,15 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 2.0.3
+
+- With cards off, Auto compacts during a long turn once the context passes the limit. The turn, its task list and its agents carry on.
+- Auto no longer waits for background agents to finish. The summary request names the ones still running.
+- Auto keeps trying after a failure or a refused summary. The waits are 1, 5, 10 and then 20 minutes. After six failures it waits for your next answer before each attempt.
+- If you stop a turn, Auto waits for your next message and doesn't count it as a failure.
+- A summary that never reports back times out, so it can't block later attempts.
+- The log says why Auto is waiting past the limit and keeps the masked error of a failed attempt.
 
 ## 2.0.2
 
