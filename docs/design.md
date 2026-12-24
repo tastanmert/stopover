@@ -1,4 +1,4 @@
-# Stopover 2.0.3 design
+# Stopover 2.0.4 design
 
 The default path saves a local Markdown snapshot at the start of compaction. Claude Code or the user chooses when to compact. After success, the first human prompt carries a short reminder with the available backup and transcript paths.
 
@@ -77,6 +77,14 @@ Typing, submitting a message or starting another main turn cancels the timer. Re
 
 Session status is `busy` while a background agent runs, so follow the main turn through `turn.start` and `turn.complete`. Once it has ended, a `busy` status does not block an automatic job. The engine runs a queued `/compact` beside a running agent, the agent survives and its notification starts a turn on the compacted conversation. List running agents from `$.agent.list()` with their IDs in the summary instructions. A turn that such a notification starts cancels the timer without delaying the next attempt. A manual job still waits for `idle`.
 
+#### Kept lessons
+
+Append `LESSONS` to the instructions of every summary Stopover requests: the button, `/stopover-compact`, Auto between turns and Auto inside a turn. It asks for a final "Kept lessons" section with facts and working commands that were confirmed in the session and can matter again. An earlier list is copied word for word and changes only on contrary evidence. Exclude guesses, one-off bugs, secrets and anything that reads as permission for an action the user must approve each time. Keep at most 40 lines.
+
+Leave the engine's own compactions without it (principle 1). Stopover neither parses the list nor writes it to a file.
+
+In copies of two real sessions, 18 of 21 useful lessons were still usable after four compactions with the request, and 6 of 21 in the summaries those sessions had without it. Across five sessions, 67 of the 72 lines in the last lists were judged useful and one was partly wrong. Of 116 lessons in earlier lists, 112 reached the next summary unchanged. In short scripted sessions both variants kept everything. Whether the list reduces repeated mistakes is unmeasured.
+
 #### Inside a running turn
 
 `$.session.compact` and `$.command.run` only work between turns. Ending the turn to compact it loses work: a one-shot `claude -p` exits with the rest undone, and a host treats the cut turn as finished or stopped. The engine compacts between two steps by itself when the context passes its own limit, so let it do that at Stopover's limit.
@@ -112,7 +120,7 @@ Both timers use `kind: auto-compact`. With cards disabled, proceed directly to c
 - `/stopover` shows context size and the effective limit, followed by the mode, the note path if enabled and up to five recent entries with local dates and times.
 - With cards disabled, `/stopover-note` and `/stopover-handoff` point to the setting and return without starting a job.
 - With cards enabled, `/stopover-note` and Just save a note start a `note` job. Stopover checks ownership and verifies the card, remembers the section key and logs `saved:note`. An unchanged section logs `saved:unchanged`. A missing section or incomplete reply logs `failed:note`. The job skips the snapshot and leaves the conversation open. A background shell can keep running.
-- `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) saves a snapshot and passes only the optional focus to the summarizer by default. With cards enabled it includes the best available card and backup.
+- `/stopover-compact [focus]` (`/stopover-compact [neyi korusun]`) saves a snapshot and passes only the optional focus and the kept-lessons request to the summarizer by default. With cards enabled it includes the best available card and backup.
 - `/stopover-handoff` normally writes the card following the project's closing protocol. After verification, it runs `/clear`. It runs only when a person typed it: in the terminal, over Remote Control, or in an Agent SDK host such as the desktop app. Task notifications, schedules, other sessions and plugins get `cancelled`.
 
 Require `STOPOVER-HANDOFF-READY` only for a new handoff card turn. Always check for a unique matching heading before `/clear`. Read and compare the block immediately before each command, after preparing the reminder. If the ID stays unchanged, check again at 0.5, 1.5 and 3 seconds from the first call. When verification fails, leave the session open and log `waiting:handoff`. If the command fails, log `failed:clear`. Keep the note path, available backup path and any owned section for ten minutes in either case.

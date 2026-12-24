@@ -1,4 +1,4 @@
-# Stopover 2.0.3
+# Stopover 2.0.4
 
 ## User actions
 
@@ -27,7 +27,7 @@ Evaluate Auto at session start or load, on switching to Auto, after main turns a
 
 Pause Auto while waiting for a post-compaction measurement. Require a warm cache before the first answer after startup or load. Check for an explicitly cold or expired cache when scheduling, before launching and immediately before submitting. Refresh the window and engine limit before starting. Cap Auto and fixed limits at `engineAt - 40000`, or 60% of the window if the engine limit is unknown. Auto also caps the limit at 500K. If the base is measured and the [calculated floor](design.md#internal-constants) cannot fit, leave compaction to Claude Code and notify the user once per session. Fixed limits keep a floor of `max(60000, lastCompactAfter + 40000)`. Leave a fixed-limit job to the engine if its floor exceeds the engine limit.
 
-Cancel the wait on typing, human submission or a new main turn. Require an ended main turn, an empty composer and no running main tool. A background agent does not block an automatic job. Include running agents and their IDs in the summary instructions. Background shells block only handoff. Check temporary blocks every five minutes while the cache is warm. After the card turn, poll a busy session after delays of 250 ms, 1 second, 3 seconds and 10 seconds.
+Cancel the wait on typing, human submission or a new main turn. Require an ended main turn, an empty composer and no running main tool. A background agent does not block an automatic job. Include running agents and their IDs in the summary instructions. Add the [kept-lessons request](design.md#kept-lessons) to every summary Stopover asks for, and never to one the engine or a plain `/compact` starts. Background shells block only handoff. Check temporary blocks every five minutes while the cache is warm. After the card turn, poll a busy session after delays of 250 ms, 1 second, 3 seconds and 10 seconds.
 
 During a turn, lower the engine's own limit with `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` in the current process after the last tool result, and restore it when `session.compact` arrives, at the next step or when the turn ends. Never end the turn and never write settings. Require Auto mode, disabled cards, enabled engine auto-compaction, an empty composer and a saved backup. A skip or failure must leave the turn running.
 

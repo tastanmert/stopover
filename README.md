@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-Version 2.0.3
+Version 2.0.4
 
 Stopover saves a searchable Markdown snapshot just before Claude Code compacts the conversation. Your next message gives Claude the available paths as hidden context, with a reminder to use Grep for missing details.
 
@@ -105,6 +105,8 @@ Stopover checks the timers when you open or load a session and when you switch t
 A long turn can pass the limit well before it ends. With cards off, Auto then has Claude Code compact between two steps of that turn, the way it does at its own limit. The turn, its task list and its agents carry on, and nothing is sent in your name. To do this, Stopover sets `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` for its own Claude Code process just before the check and puts your value back as the summary starts. Your settings files stay as they are. If a hook refuses the summary or it fails, the turn continues and Auto tries again later. With cards on, Auto waits for the turn to end, because a note needs a turn of its own.
 
 After a failed automatic attempt, Stopover tries again after 1, 5, 10 and then every 20 minutes. This covers errors, a summary that a hook refused, a rejected prompt and a missing backup. At the third failure it shows one notice and keeps a warning with the next time in the context row until you hide it or compaction succeeds. After six failures it waits for your next answer before each further attempt. With cards on, three attempts that used a note turn are enough for that. If the session is busy, another window holds it or the prompt box has a draft, Stopover looks again every few minutes without counting a failure. Cancelling a card turn costs no attempt and pauses new automatic card turns for ten minutes.
+
+Every summary that Stopover requests, by button, by command or in Auto, also asks for a short "Kept lessons" section: what Claude found out during the session about a command, a tool or your project, such as a flag that fails and the form that works. The next summary is asked to copy the list and to correct an entry only when later evidence contradicts it. The request leaves out guesses, secrets and anything that reads as permission to delete, deploy, publish, send or pay. The list lives only in the summary. Summaries that Claude Code starts itself, and a plain `/compact`, don't get this request.
 
 Whenever the context is past the limit and Auto has to wait, the log says why with one `deferred:…` line for each new reason.
 
@@ -253,6 +255,10 @@ Parts of the cache handling are adapted from [cache-maxxing](https://github.com/
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## 2.0.4
+
+- Summaries that Stopover requests now carry a "Kept lessons" section, so command, tool and project lessons confirmed in a session survive later compactions. Plain `/compact` and Claude Code's own summaries are unchanged.
 
 ## 2.0.3
 

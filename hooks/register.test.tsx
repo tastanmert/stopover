@@ -2,7 +2,7 @@ import { expect, mock, test as sdkTest } from 'claude-code/testing'
 import type { Engine, EngineCall, TestRest } from 'claude-code/testing'
 import type { ConfigSetArgs, EngineInterface, On, StateAddress, SessionCompactInput, SessionCompactResult, SessionState, SessionUsage } from 'claude-code'
 import type { StopoverSession } from '../types'
-import { MINUTE, SUMMARY } from './logic'
+import { LESSONS, MINUTE, SUMMARY } from './logic'
 import { register } from '../relay/hooks/register'
 import { register as registerStopover } from './register'
 
@@ -1252,6 +1252,7 @@ test('Uzun turda sınır aşılınca motor turu bölmeden özetler, kendi sını
     // An agent or a program that starts during the summary must see the person's own value.
     expect(during).toBe(previous)
     expect(d.compacts[0]?.instructions).toContain('- tarama (Explore, id a1b2)')
+    expect(d.compacts[0]?.instructions).toContain(LESSONS)
     await settle()
     expect(d.records().map(r => [r.kind, r.trigger, r.result, r.backup, r.tokensBefore, r.tokensAfter])).toEqual([
       ['auto-compact', 'limit', 'started', undefined, 300000, null],
@@ -1868,7 +1869,7 @@ for (const cause of ['boş', 'yazma', 'geri okuma', 'kart sırasında değişti'
       expect(d.records().map(r => r.result)).toEqual(['started', 'snapshot:pointer', 'compacted:summarizer'])
     } else {
       expect(d.compacts[0]?.instructions).toBe(SUMMARY + '\n\nSession handoff card:\n' + heading +
-        '\nChanged\n\nFull transcript: ' + d.transcript + '. If a detail is missing, read it from there instead of guessing.')
+        '\nChanged\n\nFull transcript: ' + d.transcript + '. If a detail is missing, read it from there instead of guessing.\n\n' + LESSONS)
       expect(d.records().map(r => r.result)).toEqual(['started', 'snapshot:none', 'compacted:summarizer'])
     }
     expect(await $.session.compact({ trigger: 'auto', messages })).toEqual(d.result)
@@ -4209,7 +4210,7 @@ test('Kart ve yedek yoksa odak, SUMMARY ve transkript korunur', async ($, on) =>
   await command($, 'stopover-compact', 'odak')
   await completeCardWithoutEdit($, d)
   expect(d.compacts[0]?.instructions).toBe('odak\n\n' + SUMMARY + '\n\nFull transcript: ' + d.transcript +
-    '. If a detail is missing, read it from there instead of guessing.')
+    '. If a detail is missing, read it from there instead of guessing.\n\n' + LESSONS)
   expect(d.records().map(r => r.result)).toEqual(['started', 'snapshot:none', 'compacted:summarizer'])
   expect(d.records().at(-1).backup).toBe('none')
 })
@@ -6163,7 +6164,7 @@ for (const trigger of ['manual', 'auto'] as const) {
       if (trigger === 'manual') await command($, 'stopover-compact', 'keep focus')
       await d.clock.advance(3000)
       expect(d.compacts).toHaveLength(1)
-      expect(d.compacts[0]?.instructions).toBe(trigger === 'manual' ? 'keep focus' : '')
+      expect(d.compacts[0]?.instructions).toBe(trigger === 'manual' ? 'keep focus\n\n' + LESSONS : LESSONS)
       expect(d.prompts).toEqual([])
       expect(d.noteReads).toBe(0)
       expect(d.file).toBe(heading + '\nprivate note')

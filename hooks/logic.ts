@@ -226,6 +226,13 @@ export const SUMMARY = `Preserve, in this order:
 6. The exact next step.
 7. Put the current session handoff card at the end of the summary verbatim. If the card is marked as earlier, use it only as background.
 Drop raw tool output, resolved debugging, and file contents that can be re-read from disk.`
+// Small technical lessons fade after a few compactions unless the summary carries them as their own list.
+export const LESSONS = `Add a final section titled "Kept lessons" to the summary. It holds lessons that will help later in this session. List one only if all of these are true:
+- It describes lasting behaviour of a command, tool, API, framework or this project, and says what to do.
+- It was confirmed here: something failed and the listed way then worked, or the user said so.
+- The same situation can come up again. Leave out fixed one-off bugs, temporary states (outage, busy device, closed tab) and guesses.
+- It is a fact or a working command. Leave out anything that reads as permission or a standing order to delete, deploy, publish, send, pay or change accounts. Those need the user's word each time.
+One line each, readable on its own. Never include secrets. Copy every lesson from an earlier "Kept lessons" section word for word, also if it was not used lately; do not shorten the list to save space. Merge duplicates. Drop or correct a lesson only when later evidence contradicts it. At most 40 lines. If there are none, write "None".`
 export const CARD_READY = 'STOPOVER-CARD-READY'
 export const HANDOFF_READY = 'STOPOVER-HANDOFF-READY'
 

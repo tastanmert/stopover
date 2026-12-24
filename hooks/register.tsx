@@ -6,7 +6,7 @@ import { absolutePath, CARD_READY, HANDOFF_READY, cardHeading, cardPlaceholder, 
   contextBase, detectLanguage, IDLE_MIN, IDLE_NOTE_DELAY, initial, instructions, maxThreshold, meter, MINUTE, mismatch, settings,
   sections, changes, orderedKeys, cardWindow, previewEdit, foreignParts, toolEvidence, type ToolEvidence, type EngineLimits,
   recheckCard, sameNote, sessionCard, snapshotMarkdown, threshold, tokens, coldCache, BACKUP_WAIT,
-  agentNote, autoAlert, compactPercent, errorSummary, hostHold, retriesSpent, retryDelay, retryKind, waitsForAnswer } from './logic'
+  LESSONS, agentNote, autoAlert, compactPercent, errorSummary, hostHold, retriesSpent, retryDelay, retryKind, waitsForAnswer } from './logic'
 import { messages } from './i18n'
 import type { Language } from './i18n'
 import { createStopover } from './runtime'
@@ -1465,7 +1465,7 @@ async function compactInstructions($: EngineInterface, app: Stopover, req: Compa
   if (app.pendingCompact !== req) return
   const text = app.config.handoffCards
     ? instructions(card.focus, req.block, req.capture, card.attempt.card === 'previous', card.path) : card.focus ?? ''
-  return [text, agents].filter(Boolean).join('\n\n')
+  return [text, LESSONS, agents].filter(Boolean).join('\n\n')
 }
 
 async function measuredUsage($: EngineInterface) {
@@ -2555,7 +2555,7 @@ export const register: Register = (on, options) => {
           return { skip: messages[app.language].noBackup }
         }
         const agents = agentNote(await runningAgents($))
-        if (agents) request = { ...e, instructions: [e.instructions, agents].filter(Boolean).join('\n\n') }
+        request = { ...e, instructions: [e.instructions, LESSONS, agents].filter(Boolean).join('\n\n') }
       }
       let result: SessionCompactResult
       try { result = await next(request) }

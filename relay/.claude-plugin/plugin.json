@@ -1,6 +1,6 @@
 {
   "name": "stopover-relay",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Attaches hidden instructions to Stopover prompts.",
   "author": {
     "name": "tastanmert",
