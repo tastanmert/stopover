@@ -786,7 +786,7 @@ async function sessionInfo($: EngineInterface) {
 
 // A background agent keeps the session busy after the main turn has ended. It survives a compaction.
 function mainStatus(app: Stopover, job: Job, status: SessionState['status'] | undefined) {
-  return status === 'busy' && job.auto && app.mainTurn === 'ended' ? 'idle' : status
+  return status === 'busy' && (job.auto || job.waitedBusy) && app.mainTurn === 'ended' ? 'idle' : status
 }
 
 async function runningAgents($: EngineInterface) {
@@ -1295,6 +1295,11 @@ async function readyCard($: EngineInterface, app: Stopover, card: Card, block: s
     if (delay && reason === messages[app.language].busy) {
       $.clock.after(delay, () => readyCard($, app, card, block, poll + 1))
       return
+    }
+    // Still busy after the last wait although the main turn has ended: background work, which survives a compaction.
+    if (!delay && reason === messages[app.language].busy && card.kind === 'manual' && !card.waitedBusy && app.mainTurn === 'ended') {
+      card.waitedBusy = true
+      return readyCard($, app, card, block, poll)
     }
     return void await stop($, app, card, 'skipped:blocked', reason)
   }

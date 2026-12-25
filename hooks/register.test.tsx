@@ -3571,6 +3571,32 @@ test('Karttan sonra boşta durumuna geçiş beklenir', async ($, on) => {
   expect(d.compacts).toHaveLength(1)
 })
 
+test('Arka plan ajanı oturumu meşgul tutarken elle sıkıştırma beklemenin sonunda yapılır', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  await command($, 'stopover-compact')
+  await d.clock.settle()
+  d.status = 'busy'
+  await completeCard($, d)
+  await d.clock.advance(14249)
+  expect(d.compacts).toHaveLength(0)
+  await d.clock.advance(1)
+  expect(d.compacts).toHaveLength(1)
+})
+
+test('Beklerken yeni tur başlarsa elle sıkıştırma yapılmaz', async ($, on) => {
+  const d = engine(on, $)
+  await start($)
+  await command($, 'stopover-compact')
+  await d.clock.settle()
+  d.status = 'busy'
+  await completeCard($, d)
+  await d.clock.advance(4250)
+  await $.turn.start({ text: 'yeni istek', turnId: 't9' })
+  await d.clock.advance(60000)
+  expect(d.compacts).toHaveLength(0)
+})
+
 test('Esc deneme sayılmaz ve yeni kart turunu on dakika erteler', automatic, async ($, on) => {
   const d = engine(on, $)
   const states = sessionChanges(on)
