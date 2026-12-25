@@ -10,6 +10,7 @@ export type Job = {
   kind: 'manual' | 'handoff' | 'note'
   focus?: string
   auto?: { trigger: AutoTrigger; turnId?: string }
+  waitedBusy?: boolean
 }
 export type LeaseProblem = 'otherProcess' | 'leaseError'
 export type Capture = { pointerBytes?: number; path: string; transcript: string; text: string }
